@@ -1,0 +1,409 @@
+﻿<!DOCTYPE html>
+<html lang="hu">
+<head>
+    <meta charset="UTF-8">
+    <title>Szám-alapú figyelemfenntartási teszt</title>
+    <style>
+        body {
+            margin: 0;
+            background: #111;
+            color: white;
+            font-family: Arial, sans-serif;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            text-align: center;
+        }
+
+        #container {
+            width: 90%;
+            max-width: 900px;
+        }
+
+        #stimulus {
+            font-size: 160px;
+            font-weight: bold;
+            height: 220px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        #info {
+            font-size: 22px;
+            margin-top: 20px;
+            color: #ccc;
+            line-height: 1.5;
+        }
+
+        button {
+            font-size: 20px;
+            padding: 12px 24px;
+            margin-top: 25px;
+            cursor: pointer;
+        }
+
+        input {
+            font-size: 24px;
+            padding: 10px;
+            width: 120px;
+            text-align: center;
+            margin-top: 20px;
+        }
+
+        #answerPanel {
+            display: none;
+            margin-top: 25px;
+        }
+
+        #progress {
+            font-size: 18px;
+            color: #aaa;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <div id="stimulus">CPT</div>
+
+        <div id="info">
+            Feladat: figyeld a képernyőn megjelenő számokat, és fejben számold meg,
+            hányszor jelenik meg a <b>3-as</b> szám.<br>
+            A blokk végén írd be a darabszámot.
+        </div>
+
+        <div id="progress"></div>
+
+        <button id="mainButton">Start</button>
+
+        <div id="answerPanel">
+            <div style="font-size: 22px;">Hány darab 3-as szám jelent meg ebben a blokkban?</div>
+            <input id="answerInput" type="number" min="0">
+            <br>
+            <button id="submitButton">Válasz elküldése</button>
+        </div>
+    </div>
+
+    <script>
+        const stimulusDiv = document.getElementById("stimulus");
+        const infoDiv = document.getElementById("info");
+        const progressDiv = document.getElementById("progress");
+        const mainButton = document.getElementById("mainButton");
+        const answerPanel = document.getElementById("answerPanel");
+        const answerInput = document.getElementById("answerInput");
+        const submitButton = document.getElementById("submitButton");
+
+        // -----------------------------
+        // KÍSÉRLETI BEÁLLÍTÁSOK
+        // -----------------------------
+
+        const targetNumber = 3;
+
+        const totalBlocks = 1;              // blokkok száma
+        const blockDurationMs = 90 * 1000;  // egy blokk hossza: 60 másodperc
+
+        const stimulusDuration = 180;       // szám láthatósága ms-ban
+        const minInterval = 250;            // minimum szünet két szám között
+        const maxInterval = 450;            // maximum szünet két szám között
+
+        const targetProbability = 0.15;     // kb. 15% eséllyel jelenik meg 3-as
+
+        // -----------------------------
+        // VÁLTOZÓK
+        // -----------------------------
+
+        let currentBlock = 0;
+        let globalTrial = 0;
+        let blockTrial = 0;
+
+        let experimentStartTime = null;
+        let blockStartTime = null;
+        let blockEndTime = null;
+
+        let actualTargetCount = 0;
+        let currentBlockLogStartIndex = 0;
+
+        let running = false;
+
+        let stimulusLog = [];
+        let blockSummary = [];
+
+        // -----------------------------
+        // SEGÉDFÜGGVÉNYEK
+        // -----------------------------
+
+        function randomInterval() {
+        return Math.floor(Math.random() * (maxInterval - minInterval + 1)) + minInterval;
+        }
+
+        function generateStimulus() {
+        if (Math.random() < targetProbability) {
+        return targetNumber;
+        }
+
+        let n;
+        do {
+        n = Math.floor(Math.random() * 10);
+        } while (n === targetNumber);
+
+        return n;
+        }
+
+        // -----------------------------
+        // KÍSÉRLET INDÍTÁSA
+        // -----------------------------
+
+        function startExperiment() {
+        experimentStartTime = performance.now();
+
+        currentBlock = 0;
+        globalTrial = 0;
+        stimulusLog = [];
+        blockSummary = [];
+
+        mainButton.style.display = "none";
+        answerPanel.style.display = "none";
+
+        startNextBlock();
+        }
+
+        // -----------------------------
+        // ÚJ BLOKK INDÍTÁSA
+        // -----------------------------
+
+        function startNextBlock() {
+        currentBlock++;
+
+        blockTrial = 0;
+        actualTargetCount = 0;
+        currentBlockLogStartIndex = stimulusLog.length;
+
+        running = true;
+
+        blockStartTime = performance.now();
+        blockEndTime = blockStartTime + blockDurationMs;
+
+        stimulusDiv.textContent = "+";
+        infoDiv.innerHTML = "A blokk fut. Figyeld a számokat, és fejben számold a <b>3-asokat</b>.";
+        progressDiv.textContent = `Blokk: ${currentBlock} / ${totalBlocks}`;
+
+        answerPanel.style.display = "none";
+        mainButton.style.display = "none";
+
+        setTimeout(nextTrial, 1000);
+        }
+
+        // -----------------------------
+        // KÖVETKEZŐ SZÁM MEGJELENÍTÉSE
+        // -----------------------------
+
+        function nextTrial() {
+        if (!running) return;
+
+        const now = performance.now();
+
+        if (now >= blockEndTime) {
+        finishBlock();
+        return;
+        }
+
+        const stimulus = generateStimulus();
+        const isTarget = stimulus === targetNumber;
+
+        if (isTarget) {
+        actualTargetCount++;
+        }
+
+        blockTrial++;
+        globalTrial++;
+
+        const onsetTime = performance.now();
+
+        stimulusDiv.textContent = stimulus;
+
+        stimulusLog.push({
+        block: currentBlock,
+        blockTrial: blockTrial,
+        globalTrial: globalTrial,
+        stimulus: stimulus,
+        isTarget: isTarget,
+        stimulusOnsetFromExperimentStart_ms: (onsetTime - experimentStartTime).toFixed(2),
+        stimulusOnsetFromBlockStart_ms: (onsetTime - blockStartTime).toFixed(2),
+        actualTargetsInBlock: "",
+        reportedTargetsInBlock: "",
+        countError: "",
+        blockAccuracyPercent: ""
+        });
+
+        setTimeout(() => {
+        stimulusDiv.textContent = "+";
+
+        setTimeout(nextTrial, randomInterval());
+        }, stimulusDuration);
+        }
+
+        // -----------------------------
+        // BLOKK BEFEJEZÉSE
+        // -----------------------------
+
+        function finishBlock() {
+        running = false;
+
+        stimulusDiv.textContent = "Vége";
+        infoDiv.textContent = "A blokk befejeződött.";
+        progressDiv.textContent = `Blokk: ${currentBlock} / ${totalBlocks}`;
+
+        answerPanel.style.display = "block";
+        answerInput.value = "";
+        answerInput.focus();
+        }
+
+        // -----------------------------
+        // BLOKK VÁLASZÁNAK ELMENTÉSE
+        // -----------------------------
+
+        function submitAnswer() {
+        const reportedCount = parseInt(answerInput.value, 10);
+
+        if (isNaN(reportedCount) || reportedCount < 0) {
+        alert("Adj meg egy érvényes, nem negatív számot!");
+        return;
+        }
+
+        const error = reportedCount - actualTargetCount;
+        const absError = Math.abs(error);
+
+        let accuracyPercent = 100;
+
+        if (actualTargetCount > 0) {
+        accuracyPercent = Math.max(0, 100 - (absError / actualTargetCount) * 100);
+        } else {
+        accuracyPercent = reportedCount === 0 ? 100 : 0;
+        }
+
+        accuracyPercent = accuracyPercent.toFixed(2);
+
+        blockSummary.push({
+        block: currentBlock,
+        actualTargets: actualTargetCount,
+        reportedTargets: reportedCount,
+        countError: error,
+        absoluteError: absError,
+        accuracyPercent: accuracyPercent,
+        trialsInBlock: blockTrial
+        });
+
+        // A blokk összes stimulus sorához hozzáírjuk a blokk eredményét
+        for (let i = currentBlockLogStartIndex; i < stimulusLog.length; i++) {
+        stimulusLog[i].actualTargetsInBlock = actualTargetCount;
+        stimulusLog[i].reportedTargetsInBlock = reportedCount;
+        stimulusLog[i].countError = error;
+        stimulusLog[i].blockAccuracyPercent = accuracyPercent;
+        }
+
+        answerPanel.style.display = "none";
+
+        if (currentBlock < totalBlocks) {
+        stimulusDiv.textContent = "Szünet";
+        infoDiv.innerHTML = `
+        Eredmény ebben a blokkban:<br>
+        Valós 3-asok száma: <b>${actualTargetCount}</b><br>
+        Beírt válasz: <b>${reportedCount}</b><br>
+        Eltérés: <b>${error}</b>
+        `;
+
+        mainButton.textContent = "Következő blokk";
+        mainButton.style.display = "inline-block";
+        mainButton.onclick = startNextBlock;
+        } else {
+        finishExperiment();
+        }
+        }
+
+        // -----------------------------
+        // KÍSÉRLET VÉGE
+        // -----------------------------
+
+        function finishExperiment() {
+        stimulusDiv.textContent = "Kész";
+        infoDiv.innerHTML = `
+        A teljes mérés befejeződött.<br>
+        Az eredmények CSV fájlként letölthetők.
+        `;
+
+        progressDiv.textContent = "";
+
+        mainButton.textContent = "CSV letöltése";
+        mainButton.style.display = "inline-block";
+        mainButton.onclick = downloadCSV;
+        }
+
+        // -----------------------------
+        // CSV LETÖLTÉS
+        // -----------------------------
+
+        function downloadCSV() {
+        let csv = "";
+
+        csv += "STIMULUS_LOG\n";
+        csv += "block,blockTrial,globalTrial,stimulus,isTarget,stimulusOnsetFromExperimentStart_ms,stimulusOnsetFromBlockStart_ms,actualTargetsInBlock,reportedTargetsInBlock,countError,blockAccuracyPercent\n";
+
+        stimulusLog.forEach(row => {
+        csv += [
+        row.block,
+        row.blockTrial,
+        row.globalTrial,
+        row.stimulus,
+        row.isTarget,
+        row.stimulusOnsetFromExperimentStart_ms,
+        row.stimulusOnsetFromBlockStart_ms,
+        row.actualTargetsInBlock,
+        row.reportedTargetsInBlock,
+        row.countError,
+        row.blockAccuracyPercent
+        ].join(",") + "\n";
+        });
+
+        csv += "\nBLOCK_SUMMARY\n";
+        csv += "block,actualTargets,reportedTargets,countError,absoluteError,accuracyPercent,trialsInBlock\n";
+
+        blockSummary.forEach(row => {
+        csv += [
+        row.block,
+        row.actualTargets,
+        row.reportedTargets,
+        row.countError,
+        row.absoluteError,
+        row.accuracyPercent,
+        row.trialsInBlock
+        ].join(",") + "\n";
+        });
+
+        const blob = new Blob([csv], { type: "text/csv" });
+        const url = URL.createObjectURL(blob);
+
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "cpt_counting_results.csv";
+        a.click();
+
+        URL.revokeObjectURL(url);
+        }
+
+        // -----------------------------
+        // ESEMÉNYKEZELŐK
+        // -----------------------------
+
+        mainButton.onclick = startExperiment;
+        submitButton.onclick = submitAnswer;
+
+        answerInput.addEventListener("keydown", function(event) {
+        if (event.key === "Enter") {
+        submitAnswer();
+        }
+        });
+    </script>
+</body>
+</html>
