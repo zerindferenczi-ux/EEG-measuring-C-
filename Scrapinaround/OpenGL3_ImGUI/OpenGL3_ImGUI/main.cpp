@@ -37,11 +37,21 @@
 #define ALPHA_AVG_BUFFER 512
 
 
-const float FS = 250.0f;
-const float DT = 1.0f / FS;
+float FS = 250.0f;                               // futasidoben allitodik a forras szerint (Unicorn/MindRove/CSV)
+float DT = 1.0f / FS;
 
-const int fft_sample_size = 2500;
-const float WINDOW_SEC = fft_sample_size * DT;   // 2500 * 0.004 = 10 sec
+const int fft_sample_size = 2500;                // fix marad (buffer- es tomb-meretek ehhez igazodnak)
+float WINDOW_SEC = fft_sample_size * DT;         // FS-fuggo: 250 Hz -> 10 sec, 500 Hz -> 5 sec
+
+// Egyetlen helyen szarmaztat mindent a mintaveteli frekvenciabol.
+// A processzalas megkezdese ELOTT kell hivni (adataramlas elott), a GUI szal
+// ezeket csak olvassa. A fft_sample_size szandekosan fix (Minimalis strategia).
+static void SetSamplingRate(float fs)
+{
+	FS = fs;
+	DT = 1.0f / fs;
+	WINDOW_SEC = fft_sample_size * DT;
+}
 
 const int f_alpha_low = 8;
 const int f_alpha_high = 12;
@@ -65,10 +75,9 @@ const double PI = 3.14159265358979323846;
 void HandleError(int errorCode);
 void PrintErrorMessage(int errorCode);
 
-const bool test_data = false;
-const bool use_csv = true;
-const bool use_mindrove = false;
-const char* CSV_FILE_PATH = R"(..\Teszt\Peterson\Petedefocus.csv)";
+enum class Source { UNICORN, MINDROVE, CSV, TEST };
+const Source g_source = Source::CSV;   // <-- forrasvaltashoz csak ezt az egy sort kell atirni
+const char* CSV_FILE_PATH = R"(..\..\Teszt\Peterson\Petedefocus.csv)";
 
 const int MINDROVE_BOARD_ID = (int)BoardIds::MINDROVE_WIFI_BOARD;
 const char* MINDROVE_IP_ADDRESS = "";
@@ -953,11 +962,8 @@ static void RunMindRoveAcquisition()
 	try
 	{
 		const int sampling_rate = BoardShim::get_sampling_rate(MINDROVE_BOARD_ID);
-		if (sampling_rate != static_cast<int>(FS))
-		{
-			std::cout << "MindRove sampling rate is " << sampling_rate
-				<< " Hz, while the current plotting pipeline assumes " << FS << " Hz." << std::endl;
-		}
+		SetSamplingRate((float)sampling_rate);   // FS/DT/WINDOW_SEC atvezetese (MindRove jellemzoen 500 Hz)
+		std::cout << "Sampling Rate: " << sampling_rate << " Hz" << std::endl;
 
 		const std::vector<int> eeg_channels = BoardShim::get_eeg_channels(MINDROVE_BOARD_ID);
 		if (eeg_channels.size() < 8)
@@ -1031,12 +1037,15 @@ static void RunMindRoveAcquisition()
 
 void Data_aquisition()
 {
-	if (use_mindrove)
+	if (g_source == Source::MINDROVE)
 	{
 		InitializeAcquisitionBuffers();
-		RunMindRoveAcquisition();
+		RunMindRoveAcquisition();               // az FS-t a MindRove agban a get_sampling_rate szerint allitja
 		return;
 	}
+
+	// CSV / TEST: 250 Hz-es rogzitett/szintetikus jel. (Unicorn a sajat againkban allitja.)
+	SetSamplingRate(250.0f);
 
 	float t = 0.0f;
 	int iteration = 0;
@@ -1075,7 +1084,7 @@ void Data_aquisition()
 	std::vector<float> theta_trace(fft_sample_size, 0.0f);
 	std::vector<float> beta_trace(fft_sample_size, 0.0f);
 	
-	if (use_csv)
+	if (g_source == Source::CSV)
 	{
 		std::ifstream file(CSV_FILE_PATH);
 		if (!file.is_open()) {
@@ -1230,7 +1239,7 @@ void Data_aquisition()
 			<< ", skipped: " << csv_rows_skipped << std::endl;
 		g_running = false;
 	}
-	else if (test_data)
+	else if (g_source == Source::TEST)
 	{
 		while (g_running)
 		{
@@ -1460,6 +1469,7 @@ void Data_aquisition()
 			HandleError(errorCode);
 
 			int samplingRate = UNICORN_SAMPLING_RATE;
+			SetSamplingRate((float)samplingRate);   // FS/DT/WINDOW_SEC atvezetese a Unicorn rataja szerint
 
 			// Print acquisition configuration
 			std::cout << std::endl;
