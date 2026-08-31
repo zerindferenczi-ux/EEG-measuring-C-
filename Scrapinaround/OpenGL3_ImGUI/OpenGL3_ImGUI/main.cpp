@@ -22,11 +22,13 @@
 
 #include <mutex>
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <fstream>
 #include <string>
 #include <unordered_map>
 #include <algorithm>
+#include <cctype>
 
 #include "kiss_fft.h"
 #include "Iir.h"
@@ -65,6 +67,11 @@ const double f_beta_center = 21.5;
 const double f_beta_width = 17.0;
 const int chanel_count = 8;
 const double PI = 3.14159265358979323846;
+
+// A munkamenet elejen a szurok beallasi tranziense es a nyers jel indulasi
+// ugrasa nagysagrendekkel nagyobb, mint a jel. Ennyi masodpercet hagyunk ki a
+// fuggoleges skalazasbol (elo nezet), illetve a nyito nezetbol (review).
+static constexpr float SETTLING_SEC = 2.0f;
 
 
 // Include unicorn header-file.
@@ -201,6 +208,63 @@ static void SetAcquisitionError(const std::string& message)
 	std::lock_guard<std::mutex> lock(g_settings.mtx);
 	g_settings.last_error = message;
 }
+
+// ---------------------------------------------------------------------------
+// Felvetel-visszanezes (review).
+//
+// Kulon ut az akviziciotol: a fajlt egeszben betoltjuk, egyszer vegigszurjuk,
+// es utana mar csak rajzoljuk. Nincs korpuffer es nincs idozites, ezert a
+// teljes felvetel egyszerre lathato, szabadon gorgetheto es nagyithato -
+// szemben az elo nezettel, ahol csak egy ablaknyi mult letezik.
+//
+// A Recording a betoltes utan valtozatlan, ezert a GUI-nak eleg a shared_ptr-t
+// elvennie a zar alatt; magat az adatot mar zar nelkul olvashatja.
+// ---------------------------------------------------------------------------
+struct Recording
+{
+	std::string path;
+	float sampling_rate = 250.0f;
+	std::array<std::vector<float>, 8> raw;      // csatorna-atlag levonva, mint az elo Raw nezetben
+	std::array<std::vector<float>, 8> alpha;
+	std::array<std::vector<float>, 8> theta;
+	std::array<std::vector<float>, 8> beta;
+	std::vector<float> occipital_rms;
+	std::vector<double> ratio;
+	std::vector<double> alpha_peak_times;   // masodpercben
+	size_t skipped_rows = 0;
+
+	size_t SampleCount() const { return raw[0].size(); }
+	double DurationSec() const { return sampling_rate > 0.0f ? (double)raw[0].size() / (double)sampling_rate : 0.0; }
+
+	// A nyito nezet a beallasi szakasz utan kezdodik: az elso masodpercekben a
+	// szurok tranziense es a nyers jel indulasi ugrasa nagysagrendekkel nagyobb,
+	// mint a jel, es teljesen elnyomna a fuggoleges skalat. Balra gorgetve a
+	// tranziens tovabbra is megnezheto.
+	double ViewStartSec() const
+	{
+		return (DurationSec() > (double)SETTLING_SEC * 2.0) ? (double)SETTLING_SEC : 0.0;
+	}
+};
+
+std::mutex g_review_mtx;
+std::shared_ptr<const Recording> g_review;
+std::string g_review_error;
+std::atomic<bool> g_review_loading{ false };
+
+static std::shared_ptr<const Recording> CurrentReview()
+{
+	std::lock_guard<std::mutex> lock(g_review_mtx);
+	return g_review;
+}
+
+static std::string CurrentReviewError()
+{
+	std::lock_guard<std::mutex> lock(g_review_mtx);
+	return g_review_error;
+}
+
+static void StartReview(const std::string& path);   // implementacio a szurok utan
+static void StopReview();
 
 // ---------------------------------------------------------------------------
 // Nyers adat rogzitese CSV-be.
@@ -367,8 +431,6 @@ static void SetupNextPlotView(bool display_window_changed)
 // beallasi szakaszon TULI mintak tartomanyahoz. A masodik ablaktol a tranziens
 // mar felul lett irva, ott mehet a szokasos auto-fit.
 // ---------------------------------------------------------------------------
-static constexpr float SETTLING_SEC = 2.0f;
-
 static int SettlingSampleCount()
 {
 	return std::min((int)(FS * SETTLING_SEC), fft_sample_size / 2);
@@ -703,6 +765,119 @@ static void DrawThetaBetaRatio()
 }
 
 // A rogzites sajat kis kerete, a fo ablak folott.
+// ---------------------------------------------------------------------------
+// Review nezet.
+//
+// Ket dologban ter el az elo nezettol: az egesz felvetel lathato (nem csak egy
+// ablaknyi), es a pan/zoom engedelyezett (nincs ImPlotFlags_NoInputs). Az X
+// tengelyt nem auto-fit-eljuk, mert az minden kepkockan elvenne a kezi nezetet;
+// az Y-t igen, igy nagyitaskor a fuggoleges skala a lathato reszhez igazodik.
+// ---------------------------------------------------------------------------
+static constexpr ImPlotFlags REVIEW_PLOT_FLAGS = ImPlotFlags_NoMenus;
+static constexpr ImPlotSubplotFlags REVIEW_GRID_FLAGS =
+	ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoMenus;
+static constexpr int REVIEW_MAX_POINTS = 4000;   // nagysagrendileg a plot szelessege pixelben
+static constexpr int REVIEW_MAX_MARKERS = 3000;  // ennel tobb csucsjeloles amugy is olvashatatlan
+
+// Csak a lathato tartomanyt rajzolja, es ha az tul suru, ritkitva. Enelkul egy
+// oras felvetelnel kepkockankent tobb millio pontot iteralnank vegig. A ritkitas
+// kizoomolva elrejthet egy-egy tuskét - ranagyitva a teljes felbontas latszik.
+template <typename T>
+static void PlotVisibleRange(const char* label, const std::vector<T>& data, double dt)
+{
+	if (data.size() < 2)
+		return;
+
+	const ImPlotRect limits = ImPlot::GetPlotLimits();
+	const int count = (int)data.size();
+
+	int begin = (int)std::floor(limits.X.Min / dt) - 1;
+	int end = (int)std::ceil(limits.X.Max / dt) + 2;
+	begin = std::max(0, std::min(begin, count));
+	end = std::max(begin, std::min(end, count));
+
+	const int visible = end - begin;
+	if (visible < 2)
+		return;
+
+	const int stride = std::max(1, visible / REVIEW_MAX_POINTS);
+	ImPlot::PlotLine(label, data.data() + begin, visible / stride,
+		dt * stride, (double)begin * dt, ImPlotItemFlags_NoLegend,
+		0, (int)(stride * sizeof(T)));
+}
+
+static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
+	const std::array<std::vector<float>, 8>& data, const char* y_label,
+	bool show_alpha_peaks, ImPlotCond fit_cond)
+{
+	const double dt = 1.0 / (double)rec.sampling_rate;
+	const double duration = rec.DurationSec();
+	const double view_start = rec.ViewStartSec();
+
+	if (ImPlot::BeginSubplots(grid_id, CHANNEL_GRID_ROWS, CHANNEL_GRID_COLS, ImVec2(-1, -1), REVIEW_GRID_FLAGS))
+	{
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			const std::string plot_title = "Ch" + std::to_string(ch + 1);
+
+			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), REVIEW_PLOT_FLAGS))
+			{
+				ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+				ImPlot::SetupAxisLimits(ImAxis_X1, view_start, duration, fit_cond);
+
+				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
+				PlotVisibleRange(plot_title.c_str(), data[ch], dt);
+
+				if (show_alpha_peaks && !rec.alpha_peak_times.empty())
+				{
+					const ImPlotRect limits = ImPlot::GetPlotLimits();
+					std::vector<double> xs;
+					std::vector<double> ys;
+
+					for (double t : rec.alpha_peak_times)
+					{
+						if (t < limits.X.Min || t > limits.X.Max)
+							continue;
+
+						const size_t idx = (size_t)(t * (double)rec.sampling_rate);
+						if (idx < data[ch].size())
+						{
+							xs.push_back(t);
+							ys.push_back((double)data[ch][idx]);
+						}
+
+						if (xs.size() > (size_t)REVIEW_MAX_MARKERS)
+							break;
+					}
+
+					if (!xs.empty() && xs.size() <= (size_t)REVIEW_MAX_MARKERS)
+						ImPlot::PlotScatter("detected alpha waves", xs.data(), ys.data(), (int)xs.size());
+				}
+
+				ImPlot::EndPlot();
+			}
+		}
+
+		ImPlot::EndSubplots();
+	}
+}
+
+template <typename T>
+static void DrawReviewSinglePlot(const char* plot_title, const char* y_label,
+	const std::vector<T>& data, double sampling_rate, double duration, double view_start, ImPlotCond fit_cond)
+{
+	if (ImPlot::BeginPlot(plot_title, ImVec2(-1, -1), REVIEW_PLOT_FLAGS))
+	{
+		ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+		ImPlot::SetupAxisLimits(ImAxis_X1, view_start, duration, fit_cond);
+
+		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
+		PlotVisibleRange(plot_title, data, 1.0 / sampling_rate);
+
+		ImPlot::EndPlot();
+	}
+}
+
 class MyApp : public App
 {
 public:
@@ -727,6 +902,10 @@ public:
 		if (show_main_window)
 		{
 			DrawStartWindow();
+		}
+		else if (review_mode)
+		{
+			DrawReviewWindow();
 		}
 		else if (evaluate)
 		{
@@ -763,12 +942,127 @@ private:
 		{
 			StartAcquisition(selected_source, csv_path);
 			evaluate = true;
+			review_mode = false;
 			show_main_window = false;
+		}
+
+		// Review: a fajlt nem lejatsszuk, hanem egeszben betoltjuk es
+		// szabadon gorgetheto/nagyithato formaban megmutatjuk.
+		if (selected_source == Source::CSV)
+		{
+			ImGui::SameLine();
+			if (ImGui::Button("Review", ImVec2(100.0f, 50.0f)))
+			{
+				StopAcquisition();
+				StartReview(csv_path);
+				review_mode = true;
+				evaluate = false;
+				show_main_window = false;
+			}
+			ImGui::SameLine();
+			ImGui::TextDisabled("Begin = lejatszas valos idoben\nReview = teljes felvetel, gorgetheto");
 		}
 
 		const std::string error = CurrentError();
 		if (!error.empty())
 			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", error.c_str());
+
+		ImGui::End();
+	}
+
+	// Betoltott felvetel megjelenitese: ugyanazok a fulek, de az egesz felvetelre
+	// es szabad pan/zoom-mal.
+	void DrawReviewWindow()
+	{
+		const ImGuiViewport* viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowPos(viewport->WorkPos);
+		ImGui::SetNextWindowSize(viewport->WorkSize);
+
+		ImGui::Begin("EEG review", nullptr,
+			ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
+			ImGuiWindowFlags_NoNavFocus);
+
+		if (ImGui::Button("New session", ImVec2(120.0f, 0.0f)))
+		{
+			StopReview();
+			last_reviewed = nullptr;
+			review_mode = false;
+			show_main_window = true;
+		}
+		ImGui::SameLine();
+
+		if (g_review_loading.load())
+		{
+			ImGui::TextDisabled("Loading recording...");
+			ImGui::End();
+			return;
+		}
+
+		const std::shared_ptr<const Recording> rec = CurrentReview();
+		if (!rec)
+		{
+			const std::string error = CurrentReviewError();
+			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s",
+				error.empty() ? "No recording loaded" : error.c_str());
+			ImGui::End();
+			return;
+		}
+
+		ImGui::TextDisabled("%s   %.1f s   fs: %.0f Hz   %llu samples   %llu alpha peaks",
+			RecordingFileName(rec->path).c_str(), rec->DurationSec(), rec->sampling_rate,
+			(unsigned long long)rec->SampleCount(),
+			(unsigned long long)rec->alpha_peak_times.size());
+
+		ImGui::SameLine();
+		const bool fit_pressed = ImGui::Button("Fit", ImVec2(70.0f, 0.0f));
+		ImGui::SameLine();
+		ImGui::TextDisabled("huzas = gorgetes, goergo = nagyitas");
+
+		// Uj felvetelnel egyszer a teljes hosszra allunk, utana a felhasznaloe a nezet.
+		const bool new_recording = (rec.get() != last_reviewed);
+		last_reviewed = rec.get();
+		const ImPlotCond fit_cond = (fit_pressed || new_recording) ? ImPlotCond_Always : ImPlotCond_Once;
+
+		ImGui::Separator();
+
+		if (ImGui::BeginTabBar("##review_views"))
+		{
+			if (ImGui::BeginTabItem("Raw"))
+			{
+				DrawReviewChannelGrid("##rv_raw", *rec, rec->raw, "microV (DC removed)", false, fit_cond);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+			{
+				DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, fit_cond);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+			{
+				DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, fit_cond);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Beta 13-30 Hz"))
+			{
+				DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, fit_cond);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Occipital Alpha"))
+			{
+				DrawReviewSinglePlot("Occipital Alpha RMS (CH6-CH7-CH8)", "uV",
+					rec->occipital_rms, (double)rec->sampling_rate, rec->DurationSec(), rec->ViewStartSec(), fit_cond);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Theta/Beta Ratio"))
+			{
+				DrawReviewSinglePlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", "theta/beta",
+					rec->ratio, (double)rec->sampling_rate, rec->DurationSec(), rec->ViewStartSec(), fit_cond);
+				ImGui::EndTabItem();
+			}
+
+			ImGui::EndTabBar();
+		}
 
 		ImGui::End();
 	}
@@ -935,6 +1229,8 @@ private:
 	bool show_demo_window = false;
 	bool show_main_window = true;
 	bool evaluate = false;
+	bool review_mode = false;
+	const Recording* last_reviewed = nullptr;   // uj felvetelnel egyszer teljes hosszra allunk
 
 	// Az Inicialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
 	Source selected_source = DEFAULT_SOURCE;
@@ -1064,16 +1360,37 @@ static bool TryParseCsvRow(const std::string& line, std::array<float, 8>& sample
 	std::stringstream ss(line);
 	std::string cell;
 	std::vector<float> row;
-	const char delimiter = (line.find(';') != std::string::npos) ? ';' : ',';
+
+	// Pontosvesszos elvalaszto eseten a fajl jo esellyel olyan gepen keszult, ahol
+	// a tizedesjel vesszo (pl. magyar Excel-export). Ilyenkor a "1,009" cellabol a
+	// std::stof csendben 1.0-t csinalna: a felvetel elvesztene a tizedesjegyeit
+	// ugy, hogy az adat kozben hihetonek latszik.
+	const bool semicolon_separated = (line.find(';') != std::string::npos);
+	const char delimiter = semicolon_separated ? ';' : ',';
 
 	while (std::getline(ss, cell, delimiter))
 	{
+		if (semicolon_separated)
+			std::replace(cell.begin(), cell.end(), ',', '.');
+
 		if (cell.empty())
 			continue;
 
 		try
 		{
-			row.push_back(std::stof(cell));
+			size_t consumed = 0;
+			const float value = std::stof(cell, &consumed);
+
+			// A cellanak maradek nelkul szamma kell alakulnia. Enelkul minden
+			// "szam + szemet" alaku cella eszrevetlenul atmenne, csonkitott
+			// ertekkel - nem csak a tizedesvesszos eset.
+			while (consumed < cell.size() && std::isspace((unsigned char)cell[consumed]))
+				consumed++;
+
+			if (consumed != cell.size())
+				return false;
+
+			row.push_back(value);
 		}
 		catch (const std::exception&)
 		{
@@ -1103,10 +1420,11 @@ static void InitializeSharedVector(SharedVector& target)
 	target.points.assign(fft_sample_size, 0.0);
 }
 
-static void UpdateThetaBetaRatio(
+// A theta/beta arany szamitasa. Onmagaban nem ir sehova, igy az elo akvizicio es
+// a felvetel-visszanezes ugyanazt a kepletet hasznalja.
+static double ComputeThetaBetaRatio(
 	const std::array<float, 8>& theta_sample,
 	const std::array<float, 8>& beta_sample,
-	int output_index,
 	std::array<double, 250>& theta_power_window,
 	std::array<double, 250>& beta_power_window,
 	int& power_window_index,
@@ -1140,11 +1458,57 @@ static void UpdateThetaBetaRatio(
 
 	const double theta_avg_power = theta_power_sum / std::max(1, power_window_count);
 	const double beta_avg_power = beta_power_sum / std::max(1, power_window_count);
-	const double ratio = theta_avg_power / (beta_avg_power + 1e-6);
+	return theta_avg_power / (beta_avg_power + 1e-6);
+}
+
+// Elo ag: a szamitott aranyt a korpufferbe irja.
+static void UpdateThetaBetaRatio(
+	const std::array<float, 8>& theta_sample,
+	const std::array<float, 8>& beta_sample,
+	int output_index,
+	std::array<double, 250>& theta_power_window,
+	std::array<double, 250>& beta_power_window,
+	int& power_window_index,
+	int& power_window_count,
+	double& theta_power_sum,
+	double& beta_power_sum)
+{
+	const double ratio = ComputeThetaBetaRatio(theta_sample, beta_sample,
+		theta_power_window, beta_power_window,
+		power_window_index, power_window_count, theta_power_sum, beta_power_sum);
 
 	std::lock_guard<std::mutex> ratio_lock(g_theta_beta_ratio.mtx);
 	if (output_index >= 0 && output_index < (int)g_theta_beta_ratio.points.size())
 		g_theta_beta_ratio.points[output_index] = ratio;
+}
+
+// CH6-CH8 atlagabol csuszoablakos RMS, gorgo osszeggel: O(N) a korabbi
+// O(N * ablak) helyett. Az elo nezet ezt kepkockankent szamolta ujra, review
+// modban pedig egy hosszu felvetelen a regi valtozat hasznalhatatlan lenne.
+static void ComputeOccipitalRms(const std::array<std::vector<float>, 8>& alpha,
+	int rms_window, std::vector<float>& out_rms)
+{
+	const int size = (int)alpha[5].size();
+	out_rms.assign(size, 0.0f);
+	if (size <= 0 || rms_window <= 0)
+		return;
+
+	double sumsq = 0.0;
+	for (int i = 0; i < size; ++i)
+	{
+		const float mean = (alpha[5][i] + alpha[6][i] + alpha[7][i]) / 3.0f;
+		sumsq += (double)mean * (double)mean;
+
+		const int begin = std::max(0, i - rms_window + 1);
+		if (i - rms_window >= 0)
+		{
+			const float old_mean = (alpha[5][i - rms_window] + alpha[6][i - rms_window] + alpha[7][i - rms_window]) / 3.0f;
+			sumsq -= (double)old_mean * (double)old_mean;
+		}
+
+		const int count = i - begin + 1;
+		out_rms[i] = (count > 0) ? (float)std::sqrt(sumsq / count) : 0.0f;
+	}
 }
 
 struct AcquisitionState
@@ -1426,6 +1790,185 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 		std::lock_guard<std::mutex> int_lock(g_int.mtx);
 		g_int.integer = state.iteration % fft_sample_size;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Review: a felvetel betoltese es egyszeri feldolgozasa.
+// ---------------------------------------------------------------------------
+
+// A "# fs=..." sort a rogzites irja a fajl elejere. Ha nincs (regebbi vagy
+// idegen felvetel), marad az alapertelmezett 250 Hz.
+static float ParseSamplingRateHeader(const std::string& line, float fallback)
+{
+	static const std::string prefix = "# fs=";
+	if (line.size() <= prefix.size() || line.compare(0, prefix.size(), prefix) != 0)
+		return fallback;
+
+	try
+	{
+		const float value = std::stof(line.substr(prefix.size()));
+		return (value > 0.0f) ? value : fallback;
+	}
+	catch (const std::exception&)
+	{
+		return fallback;
+	}
+}
+
+static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::string& error)
+{
+	std::ifstream file(path);
+	if (!file.is_open())
+	{
+		error = "Error opening recording: " + path;
+		return nullptr;
+	}
+
+	std::shared_ptr<Recording> rec = std::make_shared<Recording>();
+	rec->path = path;
+
+	std::string line;
+	bool first_line = true;
+	while (std::getline(file, line))
+	{
+		if (first_line)
+		{
+			first_line = false;
+			rec->sampling_rate = ParseSamplingRateHeader(line, rec->sampling_rate);
+		}
+
+		std::array<float, 8> sample{};
+		if (!TryParseCsvRow(line, sample))
+		{
+			rec->skipped_rows++;
+			continue;
+		}
+
+		for (int ch = 0; ch < 8; ++ch)
+			rec->raw[ch].push_back(sample[ch]);
+	}
+
+	const size_t n = rec->raw[0].size();
+	if (n < 3)
+	{
+		error = "No usable data rows in: " + path;
+		return nullptr;
+	}
+
+	// A szures a nyers (DC-t is tartalmazo) jelbol indul, ezert eloszor abbol
+	// szamolunk, es csak utana vonjuk le a csatorna-atlagot a megjelenitendo
+	// nyers gorbebol - ugyanugy, ahogy az elo Raw nezet teszi.
+	// Ugyanazok a szurok, mint az elo agon: az AcquisitionState allitja be oket,
+	// igy a szuroparameterek egy helyen maradnak.
+	AcquisitionState state((double)rec->sampling_rate);
+
+	for (int ch = 0; ch < 8; ++ch)
+	{
+		rec->alpha[ch].resize(n);
+		rec->theta[ch].resize(n);
+		rec->beta[ch].resize(n);
+	}
+	rec->ratio.resize(n);
+
+	std::array<double, 250> theta_window{};
+	std::array<double, 250> beta_window{};
+	int window_index = 0;
+	int window_count = 0;
+	double theta_sum = 0.0;
+	double beta_sum = 0.0;
+
+	std::vector<float> posterior(n, 0.0f);
+
+	for (size_t i = 0; i < n; ++i)
+	{
+		std::array<float, 8> alpha_sample{};
+		std::array<float, 8> theta_sample{};
+		std::array<float, 8> beta_sample{};
+
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			const float raw_value = rec->raw[ch][i];
+			alpha_sample[ch] = state.alpha_filters[ch].filter(raw_value);
+			theta_sample[ch] = state.theta_filters[ch].filter(raw_value);
+			beta_sample[ch] = state.beta_filters[ch].filter(raw_value);
+
+			rec->alpha[ch][i] = alpha_sample[ch];
+			rec->theta[ch][i] = theta_sample[ch];
+			rec->beta[ch][i] = beta_sample[ch];
+		}
+
+		rec->ratio[i] = ComputeThetaBetaRatio(theta_sample, beta_sample,
+			theta_window, beta_window, window_index, window_count, theta_sum, beta_sum);
+
+		posterior[i] = (alpha_sample[5] + alpha_sample[6] + alpha_sample[7]) / 3.0f;
+	}
+
+	// Itt a felvetel sajat mintavetele szerint 1 masodperc az RMS ablak.
+	ComputeOccipitalRms(rec->alpha, (int)rec->sampling_rate, rec->occipital_rms);
+
+	// A megjelenitendo nyers gorbebol levonjuk a csatorna-atlagot; enelkul a
+	// tobb tizezer uV-os DC eltolas mellett a jel nem latszana.
+	RemoveChannelMean(rec->raw);
+
+	// Alpha csucsok. Az elso ket mintat kihagyjuk: a Find_peak korbeforduló
+	// indexkezelese a korpufferre valo, itt a tomb linearis.
+	int last_peak_idx = -1000;
+	for (size_t i = 2; i < n; ++i)
+	{
+		if (Find_peak(posterior, (unsigned int)i, last_peak_idx))
+			rec->alpha_peak_times.push_back((double)i / (double)rec->sampling_rate);
+	}
+
+	return rec;
+}
+
+static std::thread g_review_thread;
+
+static void StopReview()
+{
+	if (g_review_thread.joinable())
+		g_review_thread.join();
+
+	std::lock_guard<std::mutex> lock(g_review_mtx);
+	g_review.reset();
+	g_review_error.clear();
+}
+
+static void StartReview(const std::string& path)
+{
+	if (g_review_thread.joinable())
+		g_review_thread.join();
+
+	{
+		std::lock_guard<std::mutex> lock(g_review_mtx);
+		g_review.reset();
+		g_review_error.clear();
+	}
+
+	g_review_loading.store(true);
+	g_review_thread = std::thread([path]() {
+		std::string error;
+		std::shared_ptr<Recording> rec = LoadRecording(path, error);
+
+		if (rec)
+		{
+			std::cout << "Review loaded: " << path << " ("
+				<< rec->SampleCount() << " samples, "
+				<< rec->DurationSec() << " s @ " << rec->sampling_rate << " Hz, "
+				<< rec->alpha_peak_times.size() << " alpha peaks)" << std::endl;
+		}
+		else
+		{
+			std::cerr << error << "\n";
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(g_review_mtx);
+			g_review = rec;
+			g_review_error = error;
+		}
+		g_review_loading.store(false);
+		});
 }
 
 static bool IsEscPressed()
@@ -1877,6 +2420,7 @@ int main(int, char**)
 
 	g_app_running.store(false);
 	StopAcquisition();
+	StopReview();
 	StopRecording();
 
 	return 0;
