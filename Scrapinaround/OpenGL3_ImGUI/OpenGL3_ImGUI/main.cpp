@@ -279,7 +279,8 @@ struct Recorder
 	std::atomic<bool> active{ false };   // gyors kiszallas a mintankenti uton
 	std::string path;
 	unsigned long long sample_count = 0;
-	float sampling_rate = 0.0f;
+	float sampling_rate = 0.0f;          // 0 = meg nem tudjuk (nem jott minta)
+	bool header_written = false;         // a fejlec az elso mintanal keszul
 };
 
 struct RecordingStatus
@@ -322,14 +323,17 @@ static bool StartRecording()
 
 	g_recorder.path = path;
 	g_recorder.sample_count = 0;
-	g_recorder.sampling_rate = FS;
+	g_recorder.sampling_rate = 0.0f;    // meg nem tudjuk; az elso mintanal derul ki
+	g_recorder.header_written = false;
 
-	// Mindket sort kihagyja a TryParseCsvRow visszajatszaskor (nem parse-olhato szam).
-	g_recorder.file << "# fs=" << FS << "\n";
-	g_recorder.file << "EEG 1, EEG 2, EEG 3, EEG 4, EEG 5, EEG 6, EEG 7, EEG 8\n";
+	// A fejlecet szandekosan NEM itt irjuk ki. Az FS-t az akvizicios ag allitja be
+	// a munkamenet indulasakor, a Unicorn ag viszont csak azutan, hogy a konzolon
+	// kivalasztottad az eszkozt - addig a Record gomb mar aktiv. Ha itt irnank a
+	// fejlecet, az elozo munkamenet rataja kerulne bele. Az elso rogzitett minta
+	// pillanataban viszont mar biztosan a valodi eszkozrata van ervenyben.
 
 	g_recorder.active.store(true);
-	std::cout << "Recording started: " << path << " @ " << FS << " Hz" << std::endl;
+	std::cout << "Recording started: " << path << std::endl;
 	return true;
 }
 
@@ -344,8 +348,19 @@ static void StopRecording()
 	g_recorder.file.flush();
 	g_recorder.file.close();
 
+	// Ha egy minta sem jott (pl. az akvizicio el sem indult), a fajl ures: sem
+	// fejlec, sem adat nincs benne. Nem hagyunk maga utan nulla bajtos fajlt.
+	if (!g_recorder.header_written)
+	{
+		std::remove(g_recorder.path.c_str());
+		std::cout << "Recording discarded (no samples): " << g_recorder.path << std::endl;
+		g_recorder.path.clear();
+		return;
+	}
+
 	std::cout << "Recording stopped: " << g_recorder.path
-		<< " (" << g_recorder.sample_count << " samples)" << std::endl;
+		<< " (" << g_recorder.sample_count << " samples @ "
+		<< g_recorder.sampling_rate << " Hz)" << std::endl;
 }
 
 // Az akvizicios szalrol hivando, mintankent.
@@ -357,6 +372,18 @@ static void RecordSample(const std::array<float, 8>& sample)
 	std::lock_guard<std::mutex> lock(g_recorder.mtx);
 	if (!g_recorder.file.is_open())   // a GUI kozben leallithatta
 		return;
+
+	// A fejlec az elso mintanal keszul el: ekkor mar fut az akvizicio, tehat az FS
+	// a valodi eszkozrata (Unicorn 250, MindRove tipikusan 500). Mindket sort
+	// kihagyja a TryParseCsvRow visszajatszaskor, mert nem parse-olhato szam.
+	if (!g_recorder.header_written)
+	{
+		g_recorder.sampling_rate = FS;
+		g_recorder.file << "# fs=" << FS << "\n";
+		g_recorder.file << "EEG 1, EEG 2, EEG 3, EEG 4, EEG 5, EEG 6, EEG 7, EEG 8\n";
+		g_recorder.header_written = true;
+		std::cout << "Recording rate: " << FS << " Hz" << std::endl;
+	}
 
 	char line[512];
 	const int length = snprintf(line, sizeof(line),
@@ -2077,9 +2104,6 @@ static void RunMindRoveAcquisition()
 
 static void RunCsvAcquisition()
 {
-	// Rogzitett CSV: 250 Hz-es felvetel.
-	SetSamplingRate(250.0f);
-
 	const std::string csv_path = CurrentCsvPath();
 
 	std::ifstream file(csv_path);
@@ -2089,7 +2113,22 @@ static void RunCsvAcquisition()
 		return;
 	}
 
-	std::cout << "Reading CSV file: " << csv_path << std::endl;
+	// A mintavetelt a fajl elso soraban levo "# fs=..." adja meg, ha van; enelkul
+	// (regebbi vagy idegen felvetel) marad a 250 Hz. Enelkul egy 500 Hz-es
+	// MindRove felvetel feleakkora sebesseggel es feleakkora frekvenciakkal
+	// jatszodna vissza. A Review ag ugyanezt a fuggvenyt hasznalja.
+	float file_rate = 250.0f;
+	{
+		std::string first_line;
+		if (std::getline(file, first_line))
+			file_rate = ParseSamplingRateHeader(first_line, file_rate);
+
+		file.clear();                      // az esetleges eof torlese
+		file.seekg(0, std::ios::beg);      // vissza a fajl elejere
+	}
+	SetSamplingRate(file_rate);
+
+	std::cout << "Reading CSV file: " << csv_path << " @ " << file_rate << " Hz" << std::endl;
 
 	AcquisitionState state(FS);
 	SamplePacer pacer(FS);
