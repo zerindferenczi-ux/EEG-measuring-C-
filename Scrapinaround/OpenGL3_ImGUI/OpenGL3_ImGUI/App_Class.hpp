@@ -66,6 +66,12 @@ public:
 
     // Create window with graphics context
         float main_scale = ImGui_ImplGlfw_GetContentScaleForMonitor(glfwGetPrimaryMonitor()); // Valid on GLFW 3.3+ only
+
+        // Indulaskor maximalizalt ablak. A cimsor es a talca megmarad, igy az Alt+Tab
+        // es a konzol kimenet elerheto marad; a megadott meret csak a visszaallitott
+        // (nem maximalizalt) allapotra vonatkozik.
+        glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
+
         window = glfwCreateWindow((int)(1280 * main_scale), (int)(800 * main_scale), "Dear ImGui GLFW+OpenGL3 example", nullptr, nullptr);
         if (window == nullptr)
             std::exit(1); //return 1;

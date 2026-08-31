@@ -77,7 +77,8 @@ void PrintErrorMessage(int errorCode);
 
 enum class Source { UNICORN, MINDROVE, CSV, TEST };
 const Source g_source = Source::CSV;   // <-- forrasvaltashoz csak ezt az egy sort kell atirni
-const char* CSV_FILE_PATH = R"(..\..\Teszt\Peterson\Petedefocus.csv)";
+const char* CSV_FILE_PATH = R"(..\Teszt\Peterson\Petedefocus.csv)";
+const char* RECORD_DIR = R"(..\Felvetelek)";   // ide kerulnek a Record gombbal rogzitett felvetelek (a Teszt melle)
 
 const int MINDROVE_BOARD_ID = (int)BoardIds::MINDROVE_WIFI_BOARD;
 const char* MINDROVE_IP_ADDRESS = "";
@@ -98,12 +99,6 @@ struct SharedInt {
 	std::mutex mtx;
 };
 
-struct Sharedbool {
-	bool boolean;
-	std::mutex mtx;
-};
-
-
 SharedData g_data_raw;
 SharedData g_data;
 SharedData g_data_theta;
@@ -112,9 +107,158 @@ SharedInt g_int;
 SharedInt g_disp_iteration;
 SharedVector g_points;
 SharedVector g_theta_beta_ratio;
-Sharedbool g_ssvep_enable;
 
 std::atomic<bool> g_running{ true };
+
+// ---------------------------------------------------------------------------
+// Nyers adat rogzitese CSV-be.
+// Inditas/leallitas a GUI szalrol (Start/Stop recording), iras az akvizicios
+// szalrol mintankent. A formatum megegyezik a Teszt/ alatti felvetelekkel,
+// igy a rogzitett fajl a Source::CSV agon visszajatszhato.
+// ---------------------------------------------------------------------------
+struct Recorder
+{
+	std::mutex mtx;
+	std::ofstream file;
+	std::atomic<bool> active{ false };   // gyors kiszallas a mintankenti uton
+	std::string path;
+	unsigned long long sample_count = 0;
+	float sampling_rate = 0.0f;
+};
+
+struct RecordingStatus
+{
+	bool active = false;
+	std::string path;
+	unsigned long long sample_count = 0;
+	float sampling_rate = 0.0f;
+};
+
+Recorder g_recorder;
+
+static std::string MakeRecordingPath()
+{
+	const std::time_t now = std::time(nullptr);
+	const std::tm* local_time = std::localtime(&now);
+	char stamp[32] = {};
+	if (local_time != nullptr)
+		std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", local_time);
+
+	return std::string(RECORD_DIR) + R"(\rec_)" + stamp + ".csv";
+}
+
+// A GUI szalrol hivando.
+static bool StartRecording()
+{
+	std::lock_guard<std::mutex> lock(g_recorder.mtx);
+	if (g_recorder.file.is_open())
+		return true;
+
+	CreateDirectoryA(RECORD_DIR, nullptr);   // ha mar letezik, a hibat szandekosan elnyeljuk
+
+	const std::string path = MakeRecordingPath();
+	g_recorder.file.open(path.c_str(), std::ios::out | std::ios::trunc);
+	if (!g_recorder.file.is_open())
+	{
+		std::cerr << "Error creating recording file: " << path << "\n";
+		return false;
+	}
+
+	g_recorder.path = path;
+	g_recorder.sample_count = 0;
+	g_recorder.sampling_rate = FS;
+
+	// Mindket sort kihagyja a TryParseCsvRow visszajatszaskor (nem parse-olhato szam).
+	g_recorder.file << "# fs=" << FS << "\n";
+	g_recorder.file << "EEG 1, EEG 2, EEG 3, EEG 4, EEG 5, EEG 6, EEG 7, EEG 8\n";
+
+	g_recorder.active.store(true);
+	std::cout << "Recording started: " << path << " @ " << FS << " Hz" << std::endl;
+	return true;
+}
+
+// A GUI szalrol es a program leallitasakor hivando.
+static void StopRecording()
+{
+	std::lock_guard<std::mutex> lock(g_recorder.mtx);
+	if (!g_recorder.file.is_open())
+		return;
+
+	g_recorder.active.store(false);
+	g_recorder.file.flush();
+	g_recorder.file.close();
+
+	std::cout << "Recording stopped: " << g_recorder.path
+		<< " (" << g_recorder.sample_count << " samples)" << std::endl;
+}
+
+// Az akvizicios szalrol hivando, mintankent.
+static void RecordSample(const std::array<float, 8>& sample)
+{
+	if (!g_recorder.active.load(std::memory_order_relaxed))
+		return;
+
+	std::lock_guard<std::mutex> lock(g_recorder.mtx);
+	if (!g_recorder.file.is_open())   // a GUI kozben leallithatta
+		return;
+
+	char line[512];
+	const int length = snprintf(line, sizeof(line),
+		"%.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f\n",
+		sample[0], sample[1], sample[2], sample[3],
+		sample[4], sample[5], sample[6], sample[7]);
+
+	if (length > 0 && length < (int)sizeof(line))
+		g_recorder.file.write(line, length);
+
+	g_recorder.sample_count++;
+	if ((g_recorder.sample_count % 250) == 0)   // kb. masodpercenkent, osszeomlas ellen
+		g_recorder.file.flush();
+}
+
+static RecordingStatus GetRecordingStatus()
+{
+	RecordingStatus status;
+	std::lock_guard<std::mutex> lock(g_recorder.mtx);
+	status.active = g_recorder.file.is_open();
+	status.path = g_recorder.path;
+	status.sample_count = g_recorder.sample_count;
+	status.sampling_rate = g_recorder.sampling_rate;
+	return status;
+}
+
+static void DrawRecordingControls()
+{
+	const RecordingStatus status = GetRecordingStatus();
+
+	// Csak a fajlnev, kulonben az auto-meretezo ablak a teljes utvonaltol szetterul.
+	const std::string name = status.path.substr(status.path.find_last_of("\\/") + 1);
+
+	if (status.active)
+	{
+		if (ImGui::Button("Stop recording", ImVec2(150.0f, 0.0f)))
+			StopRecording();
+
+		const double seconds = (status.sampling_rate > 0.0f)
+			? (double)status.sample_count / (double)status.sampling_rate
+			: 0.0;
+
+		ImGui::SameLine();
+		ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "REC  %.1f s", seconds);
+		ImGui::Text("%s", name.c_str());
+		ImGui::TextDisabled("%llu samples @ %.0f Hz", status.sample_count, status.sampling_rate);
+	}
+	else
+	{
+		if (ImGui::Button("Start recording", ImVec2(150.0f, 0.0f)))
+			StartRecording();
+
+		if (name.empty())
+			ImGui::TextDisabled("%s", RECORD_DIR);
+		else
+			ImGui::TextDisabled("last: %s (%llu samples)", name.c_str(), status.sample_count);
+	}
+}
 
 static constexpr float PLOT_HEIGHT = 200.0f;
 static constexpr ImVec4 SIGNAL_LINE_COLOR = ImVec4(0.0f, 1.0f, 1.0f, 1.0f);
@@ -139,6 +283,15 @@ static void SetupNextPlotView(bool display_window_changed)
 	}
 }
 
+// Piros fuggoleges vonal: a korpufferben eppen ott tart a kiiras.
+// BeginPlot/EndPlot kozott hivando.
+static void PlotWriteCursor(int write_index, int display_iteration)
+{
+	double xs[] = { ((double)write_index / FS) + (double)display_iteration * WINDOW_SEC };
+	ImPlot::SetNextLineStyle(ImVec4(1, 0, 0, 1), 4.0f);
+	ImPlot::PlotInfLines("current space", xs, 1, ImPlotItemFlags_NoLegend, true);
+}
+
 static void RemoveChannelMean(std::array<std::vector<float>, 8>& data)
 {
 	for (int ch = 0; ch < 8; ++ch)
@@ -156,16 +309,35 @@ static void RemoveChannelMean(std::array<std::vector<float>, 8>& data)
 	}
 }
 
-static void PlotFilteredSignalWindow(const char* window_title, SharedData& source_data)
+static constexpr int CHANNEL_GRID_ROWS = 4;
+static constexpr int CHANNEL_GRID_COLS = 2;
+static constexpr ImPlotSubplotFlags CHANNEL_GRID_FLAGS =
+	ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoMenus;
+
+static const char* SourceName(Source source)
+{
+	switch (source)
+	{
+	case Source::UNICORN:  return "Unicorn";
+	case Source::MINDROVE: return "MindRove";
+	case Source::CSV:      return "CSV";
+	case Source::TEST:     return "Test signal";
+	default:               return "?";
+	}
+}
+
+// Egy sav 8 csatornaja egyseges racsban, kozos idotengellyel.
+static void DrawChannelGrid(const char* grid_id, SharedData& source, const char* y_label,
+	bool remove_mean, bool with_alpha_peaks)
 {
 	std::array<std::vector<float>, 8> local_data;
 	int local_index = 0;
 	int iteration = 0;
 
 	{
-		std::lock_guard<std::mutex> data_lock(source_data.mtx);
+		std::lock_guard<std::mutex> data_lock(source.mtx);
 		for (int i = 0; i < 8; ++i)
-			local_data[i] = source_data.data[i];
+			local_data[i] = source.data[i];
 	}
 	{
 		std::lock_guard<std::mutex> int_lock(g_int.mtx);
@@ -176,27 +348,167 @@ static void PlotFilteredSignalWindow(const char* window_title, SharedData& sourc
 		iteration = g_disp_iteration.integer;
 	}
 
-	ImGui::Begin(window_title);
-	const bool display_window_changed = HasDisplayWindowChanged(window_title, iteration);
+	if (remove_mean)
+		RemoveChannelMean(local_data);
 
-	for (int ch = 0; ch < 8; ++ch)
+	std::vector<int> peak_indices;
+	std::vector<float> peak_times;
+	if (with_alpha_peaks)
 	{
-		std::string plot_title = "Ch" + std::to_string(ch + 1);
-
-		SetupNextPlotView(display_window_changed);
-		if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(-1, PLOT_HEIGHT), PLOT_FLAGS)) {
-			ImPlot::SetupAxes("sec", "microV", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
-			ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-			ImPlot::PlotLine(plot_title.c_str(), local_data[ch].data(), (int)local_data[ch].size(), DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
-
-			double xs[] = { ((double)local_index / FS) + (double)iteration * WINDOW_SEC };
-			ImPlot::SetNextLineStyle(ImVec4(1, 0, 0, 1), 4.0f);
-			ImPlot::PlotInfLines("current space", xs, 1, ImPlotItemFlags_NoLegend, true);
-
-			ImPlot::EndPlot();
+		{
+			std::lock_guard<std::mutex> points_lock(g_points.mtx);
+			peak_indices.reserve(g_points.points.size());
+			for (double p : g_points.points)
+				peak_indices.push_back(static_cast<int>(p));
 		}
+
+		peak_times.resize(peak_indices.size());
+		for (size_t k = 0; k < peak_indices.size(); ++k)
+			peak_times[k] = static_cast<float>(peak_indices[k] * DT + WINDOW_SEC * iteration);
 	}
 
+	const bool display_window_changed = HasDisplayWindowChanged(grid_id, iteration);
+
+	if (ImPlot::BeginSubplots(grid_id, CHANNEL_GRID_ROWS, CHANNEL_GRID_COLS, ImVec2(-1, -1), CHANNEL_GRID_FLAGS))
+	{
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			const std::string plot_title = "Ch" + std::to_string(ch + 1);
+
+			SetupNextPlotView(display_window_changed);
+			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), PLOT_FLAGS))
+			{
+				ImPlot::SetupAxes("sec", y_label, PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
+				ImPlot::PlotLine(plot_title.c_str(), local_data[ch].data(), (int)local_data[ch].size(),
+					DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
+
+				PlotWriteCursor(local_index, iteration);
+
+				if (with_alpha_peaks && !peak_times.empty())
+				{
+					std::vector<float> point_positions;
+					point_positions.reserve(peak_indices.size());
+					for (int idx : peak_indices)
+					{
+						if (idx >= 0 && idx < (int)local_data[ch].size())
+							point_positions.push_back(local_data[ch][idx]);
+					}
+
+					if (peak_times.size() == point_positions.size())
+						ImPlot::PlotScatter("detected alpha waves", peak_times.data(),
+							point_positions.data(), (int)point_positions.size());
+				}
+
+				ImPlot::EndPlot();
+			}
+		}
+
+		ImPlot::EndSubplots();
+	}
+}
+
+// Occipitalis alpha RMS (CH6-CH7-CH8 atlaga).
+static void DrawOccipitalAlpha()
+{
+	std::array<std::vector<float>, 8> local_data;
+	int local_index = 0;
+	int iteration = 0;
+	{
+		std::lock_guard<std::mutex> lock(g_data.mtx);
+		for (int i = 0; i < 8; i++)
+			local_data[i] = g_data.data[i];
+	}
+	{
+		std::lock_guard<std::mutex> int_lock(g_int.mtx);
+		local_index = g_int.integer;
+	}
+	{
+		std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
+		iteration = g_disp_iteration.integer;
+	}
+
+	const int size = (int)local_data[5].size();
+
+	static std::vector<float> occ_alpha;
+	if ((int)occ_alpha.size() != size)
+		occ_alpha.resize(size);
+
+	for (int i = 0; i < size; i++)
+		occ_alpha[i] = (local_data[5][i] + local_data[6][i] + local_data[7][i]) / 3.0f;
+
+	static std::vector<float> occ_alpha_rms;
+	occ_alpha_rms.resize(size);
+
+	const int rms_window = 250; // 1 sec @ 250 Hz
+
+	for (int i = 0; i < size; i++)
+	{
+		float sumsq = 0.0f;
+		int count = 0;
+
+		for (int k = std::max(0, i - rms_window + 1); k <= i; k++)
+		{
+			sumsq += occ_alpha[k] * occ_alpha[k];
+			count++;
+		}
+
+		occ_alpha_rms[i] = (count > 0) ? std::sqrt(sumsq / count) : 0.0f;
+	}
+
+	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
+	if (ImPlot::BeginPlot("Occipital Alpha RMS (CH6-CH7-CH8)", ImVec2(-1, -1), PLOT_FLAGS))
+	{
+		ImPlot::SetupAxes("sec", "uV", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
+		ImPlot::PlotLine("Occ Alpha RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
+			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
+		PlotWriteCursor(local_index, iteration);
+		ImPlot::EndPlot();
+	}
+}
+
+// Theta/beta teljesitmenyarany (CH1, CH3, CH5).
+static void DrawThetaBetaRatio()
+{
+	std::vector<double> local_ratio;
+	int local_index = 0;
+	int iteration = 0;
+	{
+		std::lock_guard<std::mutex> ratio_lock(g_theta_beta_ratio.mtx);
+		local_ratio = g_theta_beta_ratio.points;
+	}
+	{
+		std::lock_guard<std::mutex> int_lock(g_int.mtx);
+		local_index = g_int.integer;
+	}
+	{
+		std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
+		iteration = g_disp_iteration.integer;
+	}
+
+	SetupNextPlotView(HasDisplayWindowChanged("##theta_beta_tab", iteration));
+	if (ImPlot::BeginPlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", ImVec2(-1, -1), PLOT_FLAGS))
+	{
+		ImPlot::SetupAxes("sec", "theta/beta", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
+		ImPlot::PlotLine("Theta/Beta", local_ratio.data(), (int)local_ratio.size(),
+			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
+		PlotWriteCursor(local_index, iteration);
+		ImPlot::EndPlot();
+	}
+}
+
+// A rogzites sajat kis kerete, a fo ablak folott.
+static void DrawRecordingWindow()
+{
+	const ImGuiViewport* viewport = ImGui::GetMainViewport();
+	ImGui::SetNextWindowPos(
+		ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 300.0f, viewport->WorkPos.y + 40.0f),
+		ImGuiCond_FirstUseEver);
+
+	ImGui::Begin("Recording", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+	DrawRecordingControls();
 	ImGui::End();
 }
 
@@ -218,307 +530,96 @@ public:
 
 		const double targetFrameTime = 1.0 / 60.0;
 
-		{
-			std::lock_guard<std::mutex> ssvep_lock(g_ssvep_enable.mtx);
-			g_ssvep_enable.boolean = (evaluate && ssvep);
-		}
-
-		if (evaluate && !show_main_window)
-		{
-			ImGui::Begin("Navigation");
-			ImGui::Checkbox("Show channel data", &show_raw_window);
-			ImGui::Checkbox("Show filtered alpha wave", &show_alpha_window);
-			ImGui::Checkbox("Show filtered theta wave", &show_theta_window);
-			ImGui::Checkbox("Show filtered beta wave", &show_beta_window);
-			ImGui::Checkbox("Show Occipital Alpha Avg", &show_occ_alpha_window);
-			ImGui::Checkbox("Show Theta/Beta Ratio", &show_theta_beta_ratio_window);
-			ImGui::Checkbox("SSVEP measurement", &ssvep);
-			ImGui::End();
-		}
-
-		if (evaluate && !show_main_window && show_raw_window)			//displaying raw data
-		{
-			std::array<std::vector<float>, 8> local_data;
-			int local_index;
-			int iteration;
-			std::vector<int> local_points;
-			{
-				std::lock_guard<std::mutex> lock(g_data_raw.mtx);
-				for (int i = 0; i < 8; i++)
-				{
-					local_data[i] = g_data_raw.data[i];
-				}
-				std::lock_guard<std::mutex> lock2(g_int.mtx);
-				local_index = g_int.integer;
-				std::lock_guard<std::mutex> lock3(g_disp_iteration.mtx);
-				iteration = g_disp_iteration.integer;
-			}
-			RemoveChannelMean(local_data);
-			// Plot
-			ImGui::Begin("EEG measurments");
-			const bool display_window_changed = HasDisplayWindowChanged("EEG measurments", iteration);
-
-			for (int i = 0; i < 8; i++)
-			{
-				std::string plot_title = "Ch" + std::to_string(i+1);
-				SetupNextPlotView(display_window_changed);
-				if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(-1, PLOT_HEIGHT), PLOT_FLAGS)) {
-					ImPlot::SetupAxes("sec", "microV (DC removed)", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
-					ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-					ImPlot::PlotLine(plot_title.c_str(), local_data[i].data(), (int)local_data[i].size(), DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
-					double xs[] = { ((double)local_index / 250.0) + (double)iteration * WINDOW_SEC };
-					ImPlot::SetNextLineStyle(ImVec4(1, 0, 0, 1), 4.0f);
-					ImPlot::PlotInfLines("current space", xs, 1, ImPlotItemFlags_NoLegend, true);
-					ImPlot::EndPlot();
-				}
-			}
-
-			
-			ImGui::End();
-		}
-
-		if (evaluate && !show_main_window && show_alpha_window)
-		{
-			std::array<std::vector<float>, 8> local_data;
-			int local_index = 0;
-			int iteration = 0;
-			std::vector<int> local_peak_indices;
-
-			{
-				std::lock_guard<std::mutex> data_lock(g_data.mtx);
-				for (int i = 0; i < 8; ++i)
-					local_data[i] = g_data.data[i];
-			}
-			{
-				std::lock_guard<std::mutex> int_lock(g_int.mtx);
-				local_index = g_int.integer;
-			}
-			{
-				std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
-				iteration = g_disp_iteration.integer;
-			}
-			{
-				std::lock_guard<std::mutex> points_lock(g_points.mtx);
-				local_peak_indices.reserve(g_points.points.size());
-				for (double p : g_points.points)
-					local_peak_indices.push_back(static_cast<int>(p));
-			}
-
-			std::vector<float> peak_times(local_peak_indices.size());
-			for (size_t k = 0; k < local_peak_indices.size(); ++k)
-				peak_times[k] = static_cast<float>(local_peak_indices[k] * DT + WINDOW_SEC * iteration);
-
-			ImGui::Begin("Filtered alpha wave (8-12 Hz)");
-			const bool display_window_changed = HasDisplayWindowChanged("Filtered alpha wave (8-12 Hz)", iteration);
-
-			for (int ch = 0; ch < 8; ++ch)
-			{
-				std::string plot_title = "Ch" + std::to_string(ch + 1);
-
-				std::vector<float> point_positions;
-				point_positions.reserve(local_peak_indices.size());
-
-				for (int idx : local_peak_indices)
-				{
-					if (idx >= 0 && idx < (int)local_data[ch].size())
-						point_positions.push_back(local_data[ch][idx]);
-				}
-
-				SetupNextPlotView(display_window_changed);
-				if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(-1, PLOT_HEIGHT), PLOT_FLAGS)) {
-					ImPlot::SetupAxes("sec", "microV", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
-					ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-					ImPlot::PlotLine(plot_title.c_str(),local_data[ch].data(),(int)local_data[ch].size(),DT,WINDOW_SEC * iteration,ImPlotItemFlags_NoLegend);
-
-					double xs[] = { ((double)local_index / FS) + (double)iteration * WINDOW_SEC };
-					ImPlot::SetNextLineStyle(ImVec4(1, 0, 0, 1), 4.0f);
-					ImPlot::PlotInfLines("current space", xs, 1, ImPlotItemFlags_NoLegend, true);
-
-					if (!peak_times.empty() && peak_times.size() == point_positions.size())
-						ImPlot::PlotScatter(
-							"detected alpha waves",
-							peak_times.data(),
-							point_positions.data(),
-							(int)point_positions.size()
-						);
-
-					ImPlot::EndPlot();
-				}
-			}
-
-			ImGui::End();
-		}
-
-		if (evaluate && !show_main_window && show_theta_window)
-		{
-			PlotFilteredSignalWindow("Filtered theta wave (4-7 Hz)", g_data_theta);
-		}
-
-		if (evaluate && !show_main_window && show_beta_window)
-		{
-			PlotFilteredSignalWindow("Filtered beta wave (13-30 Hz)", g_data_beta);
-		}
-
-		if (evaluate && !show_main_window && show_occ_alpha_window)
-		{
-			std::array<std::vector<float>, 8> local_data;
-			int iteration;
-			{
-				std::lock_guard<std::mutex> lock(g_data.mtx);
-				for (int i = 0; i < 8; i++){
-					local_data[i] = g_data.data[i];
-				}
-				std::lock_guard<std::mutex> lock2(g_disp_iteration.mtx);
-				iteration = g_disp_iteration.integer;
-			}
-
-			ImGui::Begin("Occipital Alpha Avg (CH6-CH7-CH8)",&show_occ_alpha_window);
-			const bool display_window_changed = HasDisplayWindowChanged("Occipital Alpha Avg (CH6-CH7-CH8)", iteration);
-			
-			static std::vector<float> occ_alpha;
-			int size = local_data[5].size();
-
-			if (occ_alpha.size() != size){
-				occ_alpha.resize(size);
-			}
-
-			for (int i = 0; i < size; i++){
-				occ_alpha[i] =
-					(local_data[5][i] +
-						local_data[6][i] +
-						local_data[7][i]) / 3.0f;
-			}
-			static std::vector<float> occ_alpha_rms;										//RMS of occ_alpha
-			occ_alpha_rms.resize(size);
-
-			const int rms_window = 250; // 1 sec @ 250 Hz
-
-			for (int i = 0; i < size; i++)
-			{
-				float sumsq = 0.0f;
-				int count = 0;
-
-				for (int k = std::max(0, i - rms_window + 1); k <= i; k++)
-				{
-					sumsq += occ_alpha[k] * occ_alpha[k];
-					count++;
-				}
-
-				occ_alpha_rms[i] = (count > 0) ? std::sqrt(sumsq / count) : 0.0f;
-			}
-
-			SetupNextPlotView(display_window_changed);
-			if (ImPlot::BeginPlot("Occipital Alpha Avg", ImVec2(-1, PLOT_HEIGHT), PLOT_FLAGS))
-			{
-				ImPlot::SetupAxes("sec", "uV", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
-				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-				ImPlot::PlotLine("Occ Alpha RMS",occ_alpha_rms.data(),occ_alpha_rms.size(), DT,WINDOW_SEC * iteration,ImPlotItemFlags_NoLegend);
-				ImPlot::EndPlot();
-			}
-
-			ImGui::End();
-		}
-
-		if (evaluate && !show_main_window && show_theta_beta_ratio_window)
-		{
-			std::vector<double> local_ratio;
-			int iteration;
-			{
-				std::lock_guard<std::mutex> ratio_lock(g_theta_beta_ratio.mtx);
-				local_ratio = g_theta_beta_ratio.points;
-			}
-			{
-				std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
-				iteration = g_disp_iteration.integer;
-			}
-
-			ImGui::Begin("Theta/Beta Power Ratio (CH1, CH3, CH5)", &show_theta_beta_ratio_window);
-
-			const bool display_window_changed = HasDisplayWindowChanged("Theta/Beta Power Ratio (CH1, CH3, CH5)", iteration);
-			SetupNextPlotView(display_window_changed);
-			if (ImPlot::BeginPlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", ImVec2(-1, PLOT_HEIGHT), PLOT_FLAGS))
-			{
-				ImPlot::SetupAxes("sec", "theta/beta", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
-				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-				ImPlot::PlotLine("Theta/Beta CH1 CH3 CH5", local_ratio.data(), local_ratio.size(), DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
-				ImPlot::EndPlot();
-			}
-
-			ImGui::End();
-		}
-
-		if (evaluate && !show_main_window && ssvep)			//SSVEP stimulation
-		{
-
-			const float MAX_ALPHA = 1.0f;
-			const float MIN_ALPHA = 0.f;
-
-			float currentTime = ImGui::GetTime();
-
-			// Calculate the factor [0, 1] based on time and frequency
-			float blinkFactor = round((std::sin(currentTime * 2.0f * PI * ssvep_frequency) + 1.0f) * 0.5f);
-
-			ImVec4 baseColor = ImVec4(1.0f, 1.0f, 1.0f, blinkFactor); //white
-			
-
-			ImU32 blinkingColor = ImGui::GetColorU32(baseColor);
-
-			// 4. Drawing the Rectangle
-			ImVec2 rect_min = ImVec2(50, 150);
-			ImVec2 rect_max = ImVec2(250, 350);
-
-			ImGui::Begin("SSVEP Stimulation");
-			ImDrawList* draw_list = ImGui::GetWindowDrawList();
-			draw_list->AddRectFilled(rect_min, rect_max, blinkingColor);
-			draw_list->AddRect(rect_min, rect_max, ImGui::GetColorU32(IM_COL32_BLACK), 0.0f, 0, 2.0f);
-			
-			ImGui::InputFloat("ssvep frequency", &ssvep_frequency, 0.1f, 1.0f);
-
-			ImGui::End();
-		}
-
-
 		if (show_main_window)
 		{
-			ImGui::SetNextWindowSize(ImVec2(320.0f, 280.0f), ImGuiCond_FirstUseEver);
-			ImGui::Begin("Inicialization", &show_main_window);
-			ImGui::Text("Hello from another window!");
-
-			if (ImGui::Button("Begin", ImVec2(100.0f, 50.0f)))
-			{
-				evaluate = true;
-				show_main_window = false;
-			}
-
-			ImGui::Separator();
-
-			ImGui::Checkbox("Show channel data", &show_raw_window);
-			ImGui::Checkbox("Show filtered alpha wave", &show_alpha_window);
-			ImGui::Checkbox("Show filtered theta wave", &show_theta_window);
-			ImGui::Checkbox("Show filtered beta wave", &show_beta_window);
-			ImGui::Checkbox("Show Occipital Alpha Avg",&show_occ_alpha_window);
-			ImGui::Checkbox("Show Theta/Beta Power Ratio", &show_theta_beta_ratio_window);
-
-			ImGui::Checkbox("SSVEP measurement", &ssvep);
-			ImGui::End();
+			DrawStartWindow();
+		}
+		else if (evaluate)
+		{
+			DrawMeasurementWindow();
+			DrawRecordingWindow();
 		}
 
 		std::this_thread::sleep_for(std::chrono::duration<double>(targetFrameTime));
 	}
 
 private:
+	void DrawStartWindow()
+	{
+		ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f), ImGuiCond_FirstUseEver);
+		ImGui::Begin("Inicialization", &show_main_window);
+
+		ImGui::Text("Source: %s", SourceName(g_source));
+		ImGui::Separator();
+
+		if (ImGui::Button("Begin", ImVec2(100.0f, 50.0f)))
+		{
+			evaluate = true;
+			show_main_window = false;
+		}
+
+		ImGui::End();
+	}
+
+	// Egyetlen, a kepernyot kitolto ablak: felul allapotsor, alatta savonkenti fulek.
+	// Minden fulon ugyanaz a CHANNEL_GRID_ROWS x CHANNEL_GRID_COLS csatornaracs.
+	void DrawMeasurementWindow()
+	{
+		const ImGuiViewport* viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowPos(viewport->WorkPos);
+		ImGui::SetNextWindowSize(viewport->WorkSize);
+
+		ImGui::Begin("EEG", nullptr,
+			ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
+			ImGuiWindowFlags_NoNavFocus);
+
+		ImGui::TextDisabled("source: %s   fs: %.0f Hz   window: %.1f s",
+			SourceName(g_source), FS, WINDOW_SEC);
+		ImGui::Separator();
+
+		if (ImGui::BeginTabBar("##views"))
+		{
+			if (ImGui::BeginTabItem("Raw"))
+			{
+				DrawChannelGrid("##raw_grid", g_data_raw, "microV (DC removed)", true, false);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+			{
+				DrawChannelGrid("##alpha_grid", g_data, "microV", false, true);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+			{
+				DrawChannelGrid("##theta_grid", g_data_theta, "microV", false, false);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Beta 13-30 Hz"))
+			{
+				DrawChannelGrid("##beta_grid", g_data_beta, "microV", false, false);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Occipital Alpha"))
+			{
+				DrawOccipitalAlpha();
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Theta/Beta Ratio"))
+			{
+				DrawThetaBetaRatio();
+				ImGui::EndTabItem();
+			}
+
+			ImGui::EndTabBar();
+		}
+
+		ImGui::End();
+	}
+
 	bool show_demo_window = false;
 	bool show_main_window = true;
-	bool show_alpha_window = false;
-	bool show_theta_window = false;
-	bool show_beta_window = false;
-	bool show_occ_alpha_window = false;									
-	bool show_theta_beta_ratio_window = false;
-	bool show_raw_window = false;
 	bool evaluate = false;
-	float ssvep_frequency = 5.0f;
-public:
-	bool ssvep = false;
 };
 
 static bool Find_peak(const std::vector<float>& data, unsigned int idx) {
@@ -560,7 +661,7 @@ static bool Find_peak(const std::vector<float>& data, unsigned int idx) {
 	return true;
 }
 
-static double find_band_f(const std::vector<float>& ext_data, double fs, double band_low, double band_high, const char* label, bool use_ssvep_range = false) {
+static double find_band_f(const std::vector<float>& ext_data, double fs, double band_low, double band_high, const char* label) {
 	std::vector<float> data = ext_data;
 	int N = data.size();
 
@@ -604,26 +705,8 @@ static double find_band_f(const std::vector<float>& ext_data, double fs, double 
 	std::cout << "N=" << N << std::endl;
 	double freqRes = fs / N;  // frequency resolution (Hz per bin)
 
-	bool ssvep_enabled = false;
-	{
-		std::lock_guard<std::mutex> lock(g_ssvep_enable.mtx);
-		ssvep_enabled = g_ssvep_enable.boolean;
-	}
-
-	int margin_low = 0;
-	int margin_high = 0;
-
-	if (ssvep_enabled && use_ssvep_range)
-	{
-		margin_low = 0;
-		margin_high = 100;
-	}
-	else
-	{
-		margin_low = static_cast<int>(band_low / freqRes);
-		margin_high = static_cast<int>(band_high / freqRes);
-	}
-	
+	const int margin_low = static_cast<int>(band_low / freqRes);
+	const int margin_high = static_cast<int>(band_high / freqRes);
 
 	// find peak in alpha region
 	for (int i = margin_low; i < N / 2; ++i) {
@@ -645,7 +728,7 @@ static double find_band_f(const std::vector<float>& ext_data, double fs, double 
 }
 
 static double find_alpha_f(const std::vector<float>& ext_data, double fs) {
-	return find_band_f(ext_data, fs, f_alpha_low, f_alpha_high, "Alpha", true);
+	return find_band_f(ext_data, fs, f_alpha_low, f_alpha_high, "Alpha");
 }
 
 static double find_theta_f(const std::vector<float>& ext_data, double fs) {
@@ -792,6 +875,8 @@ static void InitializeAcquisitionBuffers()
 
 static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& state, bool async_frequency_update)
 {
+	RecordSample(sample);   // nyers minta rogzitese, meg a feldolgozas elott
+
 	const int iteration = state.iteration;
 
 	{
@@ -905,10 +990,10 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 			}
 
 			state.alpha_thread_running.store(true);
-			std::thread([&state]() {
-				const std::vector<float> posterior_trace = state.posterior_trace;
-				const std::vector<float> theta_trace = state.theta_trace;
-				const std::vector<float> beta_trace = state.beta_trace;
+			std::thread([&state,
+				posterior_trace = state.posterior_trace,
+				theta_trace = state.theta_trace,
+				beta_trace = state.beta_trace]() {
 				const double result = find_alpha_f(posterior_trace, FS);
 				state.alpha_f.store(result);
 				find_theta_f(theta_trace, FS);
@@ -1035,677 +1120,229 @@ static void RunMindRoveAcquisition()
 	}
 }
 
-void Data_aquisition()
+static void RunCsvAcquisition()
 {
-	if (g_source == Source::MINDROVE)
+	// Rogzitett CSV: 250 Hz-es felvetel.
+	SetSamplingRate(250.0f);
+
+	std::ifstream file(CSV_FILE_PATH);
+	if (!file.is_open())
 	{
-		InitializeAcquisitionBuffers();
-		RunMindRoveAcquisition();               // az FS-t a MindRove agban a get_sampling_rate szerint allitja
+		std::cerr << "Error opening CSV file: " << CSV_FILE_PATH << "\n";
+		g_running = false;
 		return;
 	}
 
-	// CSV / TEST: 250 Hz-es rogzitett/szintetikus jel. (Unicorn a sajat againkban allitja.)
+	std::cout << "Reading CSV file: " << CSV_FILE_PATH << std::endl;
+
+	AcquisitionState state(FS);
+	std::string line;
+	size_t csv_rows_read = 0;
+	size_t csv_rows_skipped = 0;
+	bool first_csv_row = true;
+
+	while (g_running && std::getline(file, line))
+	{
+		std::array<float, 8> sample{};
+		if (!TryParseCsvRow(line, sample))
+		{
+			if (first_csv_row)
+				std::cout << "First CSV row ignored because it does not contain 8 numeric values." << std::endl;
+
+			csv_rows_skipped++;
+			first_csv_row = false;
+			continue;
+		}
+		first_csv_row = false;
+		csv_rows_read++;
+
+		ProcessSample(sample, state, false);
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+	}
+
+	std::cout << "CSV finished. Rows read: " << csv_rows_read
+		<< ", skipped: " << csv_rows_skipped << std::endl;
+	g_running = false;
+}
+
+static void RunTestAcquisition()
+{
+	// Szintetikus jel: 250 Hz, 40 sec-es szemnyitas/szemcsukas ciklussal.
 	SetSamplingRate(250.0f);
 
+	AcquisitionState state(FS);
 	float t = 0.0f;
-	int iteration = 0;
-	bool peak_detected = false;
-	bool init_flag = false;
-	int phase_counter = -1;
-	int phase_shift = 0;
-	g_disp_iteration.integer = 0;
-	std::atomic<double> alpha_f = f_alpha_center;
 
-	std::thread alpha_thread;
-	std::atomic<bool> alpha_thread_running{ false };
-
-	// külön alpha filter minden csatornára
-	std::array<Iir::Butterworth::BandPass<4>, 8> alpha_filters;
-	std::array<Iir::Butterworth::BandPass<4>, 8> theta_filters;
-	std::array<Iir::Butterworth::BandPass<4>, 8> beta_filters;
-	for (int ch = 0; ch < 8; ch++)
+	while (g_running)
 	{
-		alpha_filters[ch].setup(FS, f_alpha_center, filter_with);
-		theta_filters[ch].setup(FS, f_theta_center, f_theta_width);
-		beta_filters[ch].setup(FS, f_beta_center, f_beta_width);
-	}
-	InitializeSharedData(g_data_raw);
-	InitializeSharedData(g_data);
-	InitializeSharedData(g_data_theta);
-	InitializeSharedData(g_data_beta);
-	InitializeSharedVector(g_theta_beta_ratio);
-	std::vector<float> posterior_trace(fft_sample_size, 0.0f);
-	std::array<double, 250> theta_power_window{};
-	std::array<double, 250> beta_power_window{};
-	int power_window_index = 0;
-	int power_window_count = 0;
-	double theta_power_sum = 0.0;
-	double beta_power_sum = 0.0;
-	std::vector<float> theta_trace(fft_sample_size, 0.0f);
-	std::vector<float> beta_trace(fft_sample_size, 0.0f);
-	
-	if (g_source == Source::CSV)
-	{
-		std::ifstream file(CSV_FILE_PATH);
-		if (!file.is_open()) {
-			std::cerr << "Error opening CSV file: " << CSV_FILE_PATH << "\n";
-			g_running = false;
-			return;
-		}
+		std::array<float, 8> sample{};
 
-		std::cout << "Reading CSV file: " << CSV_FILE_PATH << std::endl;
-		std::string line;
-		size_t csv_rows_read = 0;
-		size_t csv_rows_skipped = 0;
-		bool first_csv_row = true;
+		const float block_time = std::fmod(t, 40.0f);
+		const bool eyes_closed = (block_time < 10.0f) || (block_time >= 20.0f && block_time < 30.0f);
 
-		while (g_running && std::getline(file, line))
+		for (int ch = 0; ch < 8; ch++)
 		{
-			std::array<float, 8> sample{};
-			if (!TryParseCsvRow(line, sample))
-			{
-				if (first_csv_row)
-					std::cout << "First CSV row ignored because it does not contain 8 numeric values." << std::endl;
+			const float base_noise = ((rand() % 1000) / 1000.0f - 0.5f) * 8.0f;
+			const float theta = static_cast<float>(6.0f * std::sin(2.0f * PI * 6.0f * t));
+			const float beta = static_cast<float>(4.0f * std::sin(2.0f * PI * 20.0f * t));
 
-				csv_rows_skipped++;
-				first_csv_row = false;
-				continue;
-			}
-			first_csv_row = false;
-			csv_rows_read++;
+			const bool posterior = (ch >= 5); // CH6-CH8
 
-			{
-				std::lock_guard<std::mutex> raw_lock(g_data_raw.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_raw.data[i][iteration] = sample[i];
-			}
-
-			std::array<float, 8> filtered_sample{};
-			std::array<float, 8> theta_sample{};
-			std::array<float, 8> beta_sample{};
-			for (int i = 0; i < 8; ++i)
-			{
-				filtered_sample[i] = alpha_filters[i].filter(sample[i]);
-				theta_sample[i] = theta_filters[i].filter(sample[i]);
-				beta_sample[i] = beta_filters[i].filter(sample[i]);
-			}
-
-			{
-				std::lock_guard<std::mutex> filt_lock(g_data.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data.data[i][iteration] = filtered_sample[i];
-			}
-			{
-				std::lock_guard<std::mutex> theta_lock(g_data_theta.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_theta.data[i][iteration] = theta_sample[i];
-			}
-			{
-				std::lock_guard<std::mutex> beta_lock(g_data_beta.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_beta.data[i][iteration] = beta_sample[i];
-			}
-			UpdateThetaBetaRatio(theta_sample, beta_sample, iteration, theta_power_window, beta_power_window, power_window_index, power_window_count, theta_power_sum, beta_power_sum);
-
-			theta_trace[iteration] = 0.0f;
-			beta_trace[iteration] = 0.0f;
-			for (int i = 0; i < 8; ++i)
-			{
-				theta_trace[iteration] += theta_sample[i];
-				beta_trace[iteration] += beta_sample[i];
-			}
-			theta_trace[iteration] /= 8.0f;
-			beta_trace[iteration] /= 8.0f;
-
-			const float posterior_alpha =
-				(filtered_sample[5] + filtered_sample[6] + filtered_sample[7]) / 3.0f;
-
-			posterior_trace[iteration] = posterior_alpha;
-
-			{
-				std::lock_guard<std::mutex> points_lock(g_points.mtx);
-				if (!g_points.points.empty() &&
-					g_points.points.front() == static_cast<double>(iteration))
-				{
-					g_points.points.erase(g_points.points.begin());
-				}
-			}
-
-			if (init_flag && !peak_detected)
-				peak_detected = Find_peak(posterior_trace, iteration);
-
-			if (peak_detected)
-			{
-				if (phase_counter == -1)
-				{
-					double step_time = 1.0 / FS;
-					double angular_frequency_rad = 2.0 * PI * alpha_f.load();
-					double angular_frequency = angular_frequency_rad * 180.0 / PI;
-					double phase_per_step = angular_frequency * step_time;
-
-					if (phase_shift != 0)
-						phase_counter = static_cast<int>(
-							std::round(static_cast<double>(phase_shift) / phase_per_step)
-							);
-					else
-						phase_counter = 0;
-				}
-				else
-				{
-					phase_counter--;
-				}
-
-				if (phase_counter == 0)
-				{
-					std::lock_guard<std::mutex> points_lock(g_points.mtx);
-					if (iteration > 1)
-						g_points.points.push_back(static_cast<double>(iteration));
-
-					peak_detected = false;
-					phase_counter = -1;
-				}
-			}
-
-			if (iteration == fft_sample_size - 1)
-			{
-				if (!init_flag)
-					init_flag = true;
-
-				iteration = 0;
-
-				{
-					std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
-					g_disp_iteration.integer++;
-				}
-
-				alpha_f.store(find_alpha_f(posterior_trace, FS));
-				find_theta_f(theta_trace, FS);
-				find_beta_f(beta_trace, FS);
-			}
+			float alpha_amp = 0.0f;
+			if (posterior)
+				alpha_amp = eyes_closed ? 45.0f : 10.0f;
 			else
-			{
-				iteration++;
-			}
+				alpha_amp = eyes_closed ? 8.0f : 5.0f;
 
-			{
-				std::lock_guard<std::mutex> int_lock(g_int.mtx);
-				g_int.integer = iteration % fft_sample_size;
-			}
-
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			const float alpha = static_cast<float>(alpha_amp * std::sin(2.0f * PI * 10.0f * t));
+			sample[ch] = alpha + theta + beta + base_noise;
 		}
 
-		std::cout << "CSV finished. Rows read: " << csv_rows_read
-			<< ", skipped: " << csv_rows_skipped << std::endl;
-		g_running = false;
+		ProcessSample(sample, state, true);
+
+		t += DT;
+		std::this_thread::sleep_for(std::chrono::milliseconds(4));
 	}
-	else if (g_source == Source::TEST)
+}
+
+static void RunUnicornAcquisition()
+{
+	std::cout << "Unicorn Acquisition Example" << std::endl;
+	std::cout << "---------------------------" << std::endl << std::endl;
+
+	// Variable to store error codes.
+	int errorCode = UNICORN_ERROR_SUCCESS;
+
+	// Structure that holds the handle for the currecnt session.
+	UNICORN_HANDLE deviceHandle = 0;
+
+	try
 	{
-		while (g_running)
+		// Get available devices.
+		//-------------------------------------------------------------------------------------
+
+		// Get number of available devices.
+		unsigned int availableDevicesCount = 0;
+		errorCode = UNICORN_GetAvailableDevices(NULL, &availableDevicesCount, TRUE);
+		HandleError(errorCode);
+
+		if (availableDevicesCount < 1)
 		{
-			std::vector<float> sample(8, 0.0f);
-
-			float block_time = std::fmod(t, 40.0f);
-			bool eyes_closed = (block_time < 10.0f) || (block_time >= 20.0f && block_time < 30.0f);
-
-			for (int ch = 0; ch < 8; ch++)
-			{
-				float base_noise = ((rand() % 1000) / 1000.0f - 0.5f) * 8.0f;
-				float theta = 6.0f * std::sin(2.0f * PI * 6.0f * t);
-				float beta = 4.0f * std::sin(2.0f * PI * 20.0f * t);
-
-				bool posterior = (ch >= 5); // CH6-CH8
-
-				float alpha_amp = 0.0f;
-				if (posterior)
-					alpha_amp = eyes_closed ? 45.0f : 10.0f;
-				else
-					alpha_amp = eyes_closed ? 8.0f : 5.0f;
-
-				float alpha = alpha_amp * std::sin(2.0f * PI * 10.0f * t);
-				sample[ch] = alpha + theta + beta + base_noise;
-			}
-
-			{
-				std::lock_guard<std::mutex> raw_lock(g_data_raw.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_raw.data[i][iteration] = sample[i];
-			}
-
-			std::array<float, 8> filtered_sample{};
-			std::array<float, 8> theta_sample{};
-			std::array<float, 8> beta_sample{};
-			for (int i = 0; i < 8; ++i)
-			{
-				filtered_sample[i] = alpha_filters[i].filter(sample[i]);
-				theta_sample[i] = theta_filters[i].filter(sample[i]);
-				beta_sample[i] = beta_filters[i].filter(sample[i]);
-			}
-
-			{
-				std::lock_guard<std::mutex> filt_lock(g_data.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data.data[i][iteration] = filtered_sample[i];
-			}
-			{
-				std::lock_guard<std::mutex> theta_lock(g_data_theta.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_theta.data[i][iteration] = theta_sample[i];
-			}
-			{
-				std::lock_guard<std::mutex> beta_lock(g_data_beta.mtx);
-				for (int i = 0; i < 8; ++i)
-					g_data_beta.data[i][iteration] = beta_sample[i];
-			}
-			UpdateThetaBetaRatio(theta_sample, beta_sample, iteration, theta_power_window, beta_power_window, power_window_index, power_window_count, theta_power_sum, beta_power_sum);
-
-			theta_trace[iteration] = 0.0f;
-			beta_trace[iteration] = 0.0f;
-			for (int i = 0; i < 8; ++i)
-			{
-				theta_trace[iteration] += theta_sample[i];
-				beta_trace[iteration] += beta_sample[i];
-			}
-			theta_trace[iteration] /= 8.0f;
-			beta_trace[iteration] /= 8.0f;
-
-			const float posterior_alpha =
-				(filtered_sample[5] + filtered_sample[6] + filtered_sample[7]) / 3.0f;
-
-			posterior_trace[iteration] = posterior_alpha;
-
-			{
-				std::lock_guard<std::mutex> points_lock(g_points.mtx);
-				if (!g_points.points.empty() &&
-					g_points.points.front() == static_cast<double>(iteration))
-				{
-					g_points.points.erase(g_points.points.begin());
-				}
-			}
-
-			if (init_flag && !peak_detected)
-				peak_detected = Find_peak(posterior_trace, iteration);
-
-			if (peak_detected)
-			{
-				if (phase_counter == -1)
-				{
-					double step_time = 1.0 / FS;
-					double angular_frequency_rad = 2.0 * PI * alpha_f.load();
-					double angular_frequency = angular_frequency_rad * 180.0 / PI;
-					double phase_per_step = angular_frequency * step_time;
-
-					if (phase_shift != 0)
-						phase_counter = static_cast<int>(
-							std::round(static_cast<double>(phase_shift) / phase_per_step)
-							);
-					else
-						phase_counter = 0;
-				}
-				else
-				{
-					phase_counter--;
-				}
-
-				if (phase_counter == 0)
-				{
-					std::lock_guard<std::mutex> points_lock(g_points.mtx);
-					if (iteration > 1)
-						g_points.points.push_back(static_cast<double>(iteration));
-
-					peak_detected = false;
-					phase_counter = -1;
-				}
-			}
-
-			if (iteration == fft_sample_size - 1)
-			{
-				if (!init_flag)
-					init_flag = true;
-
-				iteration = 0;
-
-				if (!alpha_thread_running.load())
-				{
-					{
-						std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
-						g_disp_iteration.integer++;
-					}
-
-					alpha_thread_running.store(true);
-					alpha_thread = std::thread([&alpha_thread_running, &alpha_f, posterior_trace, theta_trace, beta_trace]() {
-						double result = find_alpha_f(posterior_trace, FS);
-						alpha_f.store(result);
-						find_theta_f(theta_trace, FS);
-						find_beta_f(beta_trace, FS);
-						alpha_thread_running.store(false);
-						});
-					alpha_thread.detach();
-				}
-			}
-			else
-			{
-				iteration++;
-			}
-
-			{
-				std::lock_guard<std::mutex> int_lock(g_int.mtx);
-				g_int.integer = iteration % fft_sample_size;
-			}
-
-			t += DT;
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			std::cout << "No device available. Please pair with a Unicorn device first.";
+			errorCode = UNICORN_ERROR_GENERAL_ERROR;
+			HandleError(errorCode);
 		}
+
+		//Get available device serials.
+		UNICORN_DEVICE_SERIAL* availableDevices = new UNICORN_DEVICE_SERIAL[availableDevicesCount];
+		errorCode = UNICORN_GetAvailableDevices(availableDevices, &availableDevicesCount, TRUE);
+		HandleError(errorCode);
+
+		//Print available device serials.
+		std::cout << "Available devices:" << std::endl;
+		for (unsigned int i = 0; i < availableDevicesCount; i++)
+		{
+			std::cout << "#" << i << ": " << availableDevices[i] << std::endl;
 		}
-	else
-	{
-		std::cout << "Unicorn Acquisition Example" << std::endl;
-		std::cout << "---------------------------" << std::endl << std::endl;
 
-		// Variable to store error codes.
-		int errorCode = UNICORN_ERROR_SUCCESS;
+		// Request device selection.
+		std::cout << "\nSelect device by ID #";
+		unsigned int deviceId;
+		std::cin >> deviceId;
+		if (deviceId >= availableDevicesCount || deviceId < 0)
+			errorCode = UNICORN_ERROR_GENERAL_ERROR;
 
-		// Structure that holds the handle for the currecnt session.
-		UNICORN_HANDLE deviceHandle = 0;
+		HandleError(errorCode);
+
+		// Open selected device.
+		//-------------------------------------------------------------------------------------
+		std::cout << "Trying to connect to '" << availableDevices[deviceId] << "'." << std::endl;
+		errorCode = UNICORN_OpenDevice(availableDevices[deviceId], &deviceHandle);
+
+		HandleError(errorCode);
+		std::cout << "Connected to '" << availableDevices[deviceId] << "'." << std::endl;
+		std::cout << "Device Handle: " << deviceHandle << std::endl;
+
+
+		float* acquisitionBuffer = NULL;
+
+		// Initialize acquisition members.
+		//-------------------------------------------------------------------------------------
+		unsigned int numberOfChannelsToAcquire = 0;
+		errorCode = UNICORN_GetNumberOfAcquiredChannels(deviceHandle, &numberOfChannelsToAcquire);
+		HandleError(errorCode);
+
+		UNICORN_AMPLIFIER_CONFIGURATION configuration;
+		errorCode = UNICORN_GetConfiguration(deviceHandle, &configuration);
+		HandleError(errorCode);
+
+		int samplingRate = UNICORN_SAMPLING_RATE;
+		SetSamplingRate((float)samplingRate);   // FS/DT/WINDOW_SEC atvezetese a Unicorn rataja szerint
+
+		// Print acquisition configuration
+		std::cout << std::endl;
+		std::cout << "Acquisition Configuration:" << std::endl;
+		std::cout << "Sampling Rate: " << samplingRate << "Hz" << std::endl;
+		std::cout << "Frame Length: " << FRAME_LENGTH << std::endl;
+		std::cout << "Number Of Acquired Channels: " << numberOfChannelsToAcquire << std::endl;
+		std::cout << "Data Acquisition Length: " << ACQUISITION_DURATION_S << "s" << std::endl;
+
+		//get phase shift
+		int phase_shift = 45;
+
+		// Allocate memory for the acquisition buffer.
+		int acquisitionBufferLength = numberOfChannelsToAcquire * FRAME_LENGTH;
+		acquisitionBuffer = new float[acquisitionBufferLength];
+
+		std::array<uint32_t, 8> eeg_channel_indices{};
+		for (int i = 0; i < 8; ++i)
+		{
+			std::string channel_name = "EEG " + std::to_string(i + 1);
+			errorCode = UNICORN_GetChannelIndex(deviceHandle, channel_name.c_str(), &eeg_channel_indices[i]);
+			HandleError(errorCode);
+		}
 
 		try
 		{
-			// Get available devices.
+			// Start data acquisition.
 			//-------------------------------------------------------------------------------------
-
-			// Get number of available devices.
-			unsigned int availableDevicesCount = 0;
-			errorCode = UNICORN_GetAvailableDevices(NULL, &availableDevicesCount, TRUE);
+			errorCode = UNICORN_StartAcquisition(deviceHandle, TESTSIGNAL_ENABLED);
 			HandleError(errorCode);
+			std::cout << std::endl << "Data acquisition started." << std::endl;
 
-			if (availableDevicesCount < 1)
+			// Szurok, korpufferek es a peak/FFT allapot egy helyen
+			AcquisitionState state((double)samplingRate, phase_shift);
+
+			// Acquisition loop.
+			//-------------------------------------------------------------------------------------
+			while (g_running)
 			{
-				std::cout << "No device available. Please pair with a Unicorn device first.";
-				errorCode = UNICORN_ERROR_GENERAL_ERROR;
+				if (IsEscPressed())
+					break;
+
+				// 1) Egy frame beolvasása a Unicornból
+				errorCode = UNICORN_GetData(
+					deviceHandle,
+					FRAME_LENGTH,
+					acquisitionBuffer,
+					acquisitionBufferLength
+				);
 				HandleError(errorCode);
+
+				// 2) Acquisition buffer -> EEG csatornák (uV)
+				std::array<float, 8> channel_buffer{};
+				for (int i = 0; i < 8; ++i)
+					channel_buffer[i] = acquisitionBuffer[eeg_channel_indices[i]];
+
+				// 3) Szures, korpuffer-frissites, peak-detektalas es FFT: kozos ag
+				ProcessSample(channel_buffer, state, false);
 			}
-
-			//Get available device serials.
-			UNICORN_DEVICE_SERIAL* availableDevices = new UNICORN_DEVICE_SERIAL[availableDevicesCount];
-			errorCode = UNICORN_GetAvailableDevices(availableDevices, &availableDevicesCount, TRUE);
-			HandleError(errorCode);
-
-			//Print available device serials.
-			std::cout << "Available devices:" << std::endl;
-			for (unsigned int i = 0; i < availableDevicesCount; i++)
-			{
-				std::cout << "#" << i << ": " << availableDevices[i] << std::endl;
-			}
-
-			// Request device selection.
-			std::cout << "\nSelect device by ID #";
-			unsigned int deviceId;
-			std::cin >> deviceId;
-			if (deviceId >= availableDevicesCount || deviceId < 0)
-				errorCode = UNICORN_ERROR_GENERAL_ERROR;
-
-			HandleError(errorCode);
-
-			// Open selected device.
-			//-------------------------------------------------------------------------------------
-			std::cout << "Trying to connect to '" << availableDevices[deviceId] << "'." << std::endl;
-			errorCode = UNICORN_OpenDevice(availableDevices[deviceId], &deviceHandle);
-
-			HandleError(errorCode);
-			std::cout << "Connected to '" << availableDevices[deviceId] << "'." << std::endl;
-			std::cout << "Device Handle: " << deviceHandle << std::endl;
-
-
-			float* acquisitionBuffer = NULL;
-
-			// Initialize acquisition members.
-			//-------------------------------------------------------------------------------------
-			unsigned int numberOfChannelsToAcquire = 0;
-			errorCode = UNICORN_GetNumberOfAcquiredChannels(deviceHandle, &numberOfChannelsToAcquire);
-			HandleError(errorCode);
-
-			UNICORN_AMPLIFIER_CONFIGURATION configuration;
-			errorCode = UNICORN_GetConfiguration(deviceHandle, &configuration);
-			HandleError(errorCode);
-
-			int samplingRate = UNICORN_SAMPLING_RATE;
-			SetSamplingRate((float)samplingRate);   // FS/DT/WINDOW_SEC atvezetese a Unicorn rataja szerint
-
-			// Print acquisition configuration
-			std::cout << std::endl;
-			std::cout << "Acquisition Configuration:" << std::endl;
-			std::cout << "Sampling Rate: " << samplingRate << "Hz" << std::endl;
-			std::cout << "Frame Length: " << FRAME_LENGTH << std::endl;
-			std::cout << "Number Of Acquired Channels: " << numberOfChannelsToAcquire << std::endl;
-			std::cout << "Data Acquisition Length: " << ACQUISITION_DURATION_S << "s" << std::endl;
-
-			//get phase shift
-			int phase_shift = 45;
-
-			// Allocate memory for the acquisition buffer.
-			int acquisitionBufferLength = numberOfChannelsToAcquire * FRAME_LENGTH;
-			acquisitionBuffer = new float[acquisitionBufferLength];
-
-			std::array<uint32_t, 8> eeg_channel_indices{};
-			for (int i = 0; i < 8; ++i)
-			{
-				std::string channel_name = "EEG " + std::to_string(i + 1);
-				errorCode = UNICORN_GetChannelIndex(deviceHandle, channel_name.c_str(), &eeg_channel_indices[i]);
-				HandleError(errorCode);
-			}
-
-			try
-			{
-				// Start data acquisition.
+			// Stop data acquisition.
 				//-------------------------------------------------------------------------------------
-				errorCode = UNICORN_StartAcquisition(deviceHandle, TESTSIGNAL_ENABLED);
-				HandleError(errorCode);
-				std::cout << std::endl << "Data acquisition started." << std::endl;
-
-				// Construct alpha filter
-				std::array<Iir::Butterworth::BandPass<4>, 8> alpha_filters;
-				std::array<Iir::Butterworth::BandPass<4>, 8> theta_filters;
-				std::array<Iir::Butterworth::BandPass<4>, 8> beta_filters;
-				for (int ch = 0; ch < 8; ch++)
-				{
-					alpha_filters[ch].setup((double)samplingRate, f_alpha_center, filter_with);
-					theta_filters[ch].setup((double)samplingRate, f_theta_center, f_theta_width);
-					beta_filters[ch].setup((double)samplingRate, f_beta_center, f_beta_width);
-				}
-			
-
-				bool peak_detected = false;
-				int phase_counter = -1;
-
-				// Acquisition loop.
-				//-------------------------------------------------------------------------------------
-				while (g_running)
-				{
-					if (_kbhit()) {
-						int ch = _getch();
-						if (ch == 27) {
-							std::cout << "ESC pressed. Exiting loop.\n";
-							g_running = false;
-							break;
-						}
-					}
-
-					// 1) Egy frame beolvasása a Unicornból
-					errorCode = UNICORN_GetData(
-						deviceHandle,
-						FRAME_LENGTH,
-						acquisitionBuffer,
-						acquisitionBufferLength
-					);
-					HandleError(errorCode);
-
-					// 2) Acquisition buffer -> EEG csatornák (uV)
-					std::array<float, 8> channel_buffer{};
-					for (int i = 0; i < 8; ++i)
-						channel_buffer[i] = acquisitionBuffer[eeg_channel_indices[i]];
-
-					// 3) 8 külön alpha filterrel szűrés
-					std::array<float, 8> filtered_sample{};
-					std::array<float, 8> theta_sample{};
-					std::array<float, 8> beta_sample{};
-					for (int i = 0; i < 8; ++i)
-					{
-						filtered_sample[i] = alpha_filters[i].filter(channel_buffer[i]);
-						theta_sample[i] = theta_filters[i].filter(channel_buffer[i]);
-						beta_sample[i] = beta_filters[i].filter(channel_buffer[i]);
-					}
-
-					// 4) Raw buffer frissítése
-					{
-						std::lock_guard<std::mutex> raw_lock(g_data_raw.mtx);
-						for (int i = 0; i < 8; ++i)
-							g_data_raw.data[i][iteration] = channel_buffer[i];
-					}
-
-					// 5) Szűrt buffer frissítése
-					{
-						std::lock_guard<std::mutex> filt_lock(g_data.mtx);
-						for (int i = 0; i < 8; ++i)
-							g_data.data[i][iteration] = filtered_sample[i];
-					}
-					{
-						std::lock_guard<std::mutex> theta_lock(g_data_theta.mtx);
-						for (int i = 0; i < 8; ++i)
-							g_data_theta.data[i][iteration] = theta_sample[i];
-					}
-					{
-						std::lock_guard<std::mutex> beta_lock(g_data_beta.mtx);
-						for (int i = 0; i < 8; ++i)
-							g_data_beta.data[i][iteration] = beta_sample[i];
-					}
-					UpdateThetaBetaRatio(theta_sample, beta_sample, iteration, theta_power_window, beta_power_window, power_window_index, power_window_count, theta_power_sum, beta_power_sum);
-
-					theta_trace[iteration] = 0.0f;
-					beta_trace[iteration] = 0.0f;
-					for (int i = 0; i < 8; ++i)
-					{
-						theta_trace[iteration] += theta_sample[i];
-						beta_trace[iteration] += beta_sample[i];
-					}
-					theta_trace[iteration] /= 8.0f;
-					beta_trace[iteration] /= 8.0f;
-
-					// 6) Posterior (CH6-CH7-CH8) átlagolt alpha jel
-					const float posterior_alpha =
-						(filtered_sample[5] + filtered_sample[6] + filtered_sample[7]) / 3.0f;
-
-					posterior_trace[iteration] = posterior_alpha;
-
-					// 7) Régi peak index kiforgatása
-					{
-						std::lock_guard<std::mutex> points_lock(g_points.mtx);
-						if (!g_points.points.empty() &&
-							g_points.points.front() == static_cast<double>(iteration))
-						{
-							g_points.points.erase(g_points.points.begin());
-						}
-					}
-
-					// 8) Peak detektálás a posterior jelből
-					if (init_flag && !peak_detected)
-						peak_detected = Find_peak(posterior_trace, iteration);
-
-					if (peak_detected)
-					{
-						if (phase_counter == -1)
-						{
-							double step_time = 1.0 / FS;
-							double angular_frequency_rad = 2.0 * PI * alpha_f.load();
-							double angular_frequency = angular_frequency_rad * 180.0 / PI;
-							double phase_per_step = angular_frequency * step_time;
-
-							if (phase_shift != 0)
-								phase_counter = static_cast<int>(
-									std::round(static_cast<double>(phase_shift) / phase_per_step)
-									);
-							else
-								phase_counter = 0;
-						}
-						else
-						{
-							phase_counter--;
-						}
-
-						if (phase_counter == 0)
-						{
-							std::lock_guard<std::mutex> points_lock(g_points.mtx);
-							if (iteration > 1)
-								g_points.points.push_back(static_cast<double>(iteration));
-
-							peak_detected = false;
-							phase_counter = -1;
-						}
-					}
-
-					// 9) FFT-alapú alpha freki frissítés
-					if (iteration == fft_sample_size - 1)
-					{
-						if (!init_flag)
-							init_flag = true;
-
-						iteration = 0;
-
-						{
-							std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
-							g_disp_iteration.integer++;
-						}
-
-						alpha_f.store(find_alpha_f(posterior_trace, FS));
-						find_theta_f(theta_trace, FS);
-						find_beta_f(beta_trace, FS);
-					}
-					else
-					{
-						iteration++;
-					}
-
-					// 10) Aktuális index publikálása a GUI felé
-					{
-						std::lock_guard<std::mutex> int_lock(g_int.mtx);
-						g_int.integer = iteration % fft_sample_size;
-					}
-				}
-				// Stop data acquisition.
-					//-------------------------------------------------------------------------------------
-				errorCode = UNICORN_StopAcquisition(deviceHandle);
-				HandleError(errorCode);
-				std::cout << std::endl << "Data acquisition stopped." << std::endl;
-			}
-			catch (int errorCode)
-			{
-				// Write error message to console if something goes wrong.
-				PrintErrorMessage(errorCode);
-			}
-			catch (...)
-			{
-				// Write error message to console if something goes wrong.
-				std::cout << std::endl << "An unknown error occurred." << std::endl;
-			}
-
-			// Free memory of the acquisition buffer if necessary.
-			if (acquisitionBuffer != NULL)
-			{
-				delete[] acquisitionBuffer;
-				acquisitionBuffer = NULL;
-			}
-
-			// Free memory of the device buffer if necessary.
-			if (availableDevices != NULL)
-			{
-				delete[] availableDevices;
-				availableDevices = NULL;
-			}
-
-			// Close device.
-			//-------------------------------------------------------------------------------------
-			errorCode = UNICORN_CloseDevice(&deviceHandle);
+			errorCode = UNICORN_StopAcquisition(deviceHandle);
 			HandleError(errorCode);
-			std::cout << "Disconnected from Unicorn." << std::endl;
+			std::cout << std::endl << "Data acquisition stopped." << std::endl;
 		}
 		catch (int errorCode)
 		{
@@ -1717,6 +1354,58 @@ void Data_aquisition()
 			// Write error message to console if something goes wrong.
 			std::cout << std::endl << "An unknown error occurred." << std::endl;
 		}
+
+		// Free memory of the acquisition buffer if necessary.
+		if (acquisitionBuffer != NULL)
+		{
+			delete[] acquisitionBuffer;
+			acquisitionBuffer = NULL;
+		}
+
+		// Free memory of the device buffer if necessary.
+		if (availableDevices != NULL)
+		{
+			delete[] availableDevices;
+			availableDevices = NULL;
+		}
+
+		// Close device.
+		//-------------------------------------------------------------------------------------
+		errorCode = UNICORN_CloseDevice(&deviceHandle);
+		HandleError(errorCode);
+		std::cout << "Disconnected from Unicorn." << std::endl;
+	}
+	catch (int errorCode)
+	{
+		// Write error message to console if something goes wrong.
+		PrintErrorMessage(errorCode);
+	}
+	catch (...)
+	{
+		// Write error message to console if something goes wrong.
+		std::cout << std::endl << "An unknown error occurred." << std::endl;
+	}
+}
+
+void Data_aquisition()
+{
+	InitializeAcquisitionBuffers();
+
+	switch (g_source)
+	{
+	case Source::MINDROVE:
+		RunMindRoveAcquisition();   // az FS-t a get_sampling_rate szerint allitja
+		break;
+	case Source::CSV:
+		RunCsvAcquisition();
+		break;
+	case Source::TEST:
+		RunTestAcquisition();
+		break;
+	case Source::UNICORN:
+	default:
+		RunUnicornAcquisition();    // az FS-t a UNICORN_SAMPLING_RATE szerint allitja
+		break;
 	}
 }
 
@@ -1755,6 +1444,8 @@ int main(int, char**)
 
 	if (t1.joinable())
 		t1.join();
+
+	StopRecording();
 
 	std::cout << "Join the Line:\n";
 	std::cout << "Wait for 5 seconds\n";
