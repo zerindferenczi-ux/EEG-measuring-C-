@@ -78,8 +78,11 @@ void HandleError(int errorCode);
 void PrintErrorMessage(int errorCode);
 
 enum class Source { UNICORN, MINDROVE, CSV, TEST };
-const Source g_source = Source::CSV;   // <-- forrasvaltashoz csak ezt az egy sort kell atirni
-const char* CSV_FILE_PATH = R"(..\Teszt\Peterson\Petedefocus.csv)";
+
+// Csak kezdoertekek: a forrast es a CSV utvonalat futasidoben az Inicialization
+// ablakban lehet valasztani (lasd AcquisitionSettings).
+const Source DEFAULT_SOURCE = Source::CSV;
+const char* DEFAULT_CSV_FILE_PATH = R"(..\Teszt\Peterson\Petedefocus.csv)";
 const char* RECORD_DIR = R"(..\Felvetelek)";   // ide kerulnek a Record gombbal rogzitett felvetelek (a Teszt melle)
 
 const int MINDROVE_BOARD_ID = (int)BoardIds::MINDROVE_WIFI_BOARD;
@@ -110,7 +113,94 @@ SharedInt g_disp_iteration;
 SharedVector g_points;
 SharedVector g_theta_beta_ratio;
 
-std::atomic<bool> g_running{ true };
+// ---------------------------------------------------------------------------
+// Akvizicios munkamenet.
+//
+// Ket kulon flag, mert ket kulon eletciklus:
+//   g_app_running  - az egesz program el; a GUI ablak bezarasakor valt hamisra.
+//   g_acq_running  - fut-e eppen akvizicio. A GUI szal inditja/allitja, az
+//                    akvizicios ciklusok ezt figyelik. Akkor is hamisra valt,
+//                    ha a forras magatol ert veget (pl. a CSV vegigert), igy a
+//                    GUI-bol latszik, hogy a munkamenet lezarult. Korabban egy
+//                    kozos g_running volt, ezert a CSV vegen az egesz program
+//                    "leallt" es nem lehetett ujra inditani semmit.
+// ---------------------------------------------------------------------------
+std::atomic<bool> g_app_running{ true };
+std::atomic<bool> g_acq_running{ false };
+
+// Szunet: a munkamenet el, csak nem fogyaszt/termel mintat. A Stop-tol az
+// kulonbozteti meg, hogy innen folytathato (Continue), mig a Stop lezarja a
+// szalat es utana csak uj munkamenet indithato.
+// Csak rogzitett/szintetikus forrasnal ertelmes - lasd SourceSupportsPause().
+std::atomic<bool> g_acq_paused{ false };
+
+// Az aktualis munkamenet parameterei. Inditaskor a GUI szal irja, az akvizicios
+// szal indulaskor egyszer olvassa; a hibauzenetet visszafele adja at.
+struct AcquisitionSettings
+{
+	std::mutex mtx;
+	Source source = DEFAULT_SOURCE;
+	std::string csv_path = DEFAULT_CSV_FILE_PATH;
+	std::string last_error;
+};
+
+AcquisitionSettings g_settings;
+
+void Data_aquisition();   // az akvizicios szal belepesi pontja
+
+static std::thread g_acq_thread;
+
+// Leallitja a fuato munkamenetet es megvarja a szal veget. Akkor is helyes, ha
+// az akvizicio mar magatol befejezodott: ilyenkor csak a szalat aratja le.
+static void StopAcquisition()
+{
+	g_acq_running.store(false);
+	g_acq_paused.store(false);   // kulonben egy szuneteltetett szal a varakozasban ragadna
+	if (g_acq_thread.joinable())
+		g_acq_thread.join();
+}
+
+static void StartAcquisition(Source source, const std::string& csv_path)
+{
+	StopAcquisition();   // egy korabbi (esetleg mar befejezodott) munkamenet lezarasa
+
+	{
+		std::lock_guard<std::mutex> lock(g_settings.mtx);
+		g_settings.source = source;
+		g_settings.csv_path = csv_path;
+		g_settings.last_error.clear();
+	}
+
+	g_acq_paused.store(false);
+	g_acq_running.store(true);
+	g_acq_thread = std::thread(Data_aquisition);
+}
+
+static Source CurrentSource()
+{
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	return g_settings.source;
+}
+
+static std::string CurrentCsvPath()
+{
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	return g_settings.csv_path;
+}
+
+static std::string CurrentError()
+{
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	return g_settings.last_error;
+}
+
+// Az akvizicios szalrol hivando, ha a munkamenet hibaval all le.
+static void SetAcquisitionError(const std::string& message)
+{
+	std::cerr << message << "\n";
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	g_settings.last_error = message;
+}
 
 // ---------------------------------------------------------------------------
 // Nyers adat rogzitese CSV-be.
@@ -229,37 +319,18 @@ static RecordingStatus GetRecordingStatus()
 	return status;
 }
 
-static void DrawRecordingControls()
+// Csak a fajlnev; a teljes utvonal nem ferne el a fo ablak felso soraban.
+static std::string RecordingFileName(const std::string& path)
 {
-	const RecordingStatus status = GetRecordingStatus();
+	return path.substr(path.find_last_of("\\/") + 1);
+}
 
-	// Csak a fajlnev, kulonben az auto-meretezo ablak a teljes utvonaltol szetterul.
-	const std::string name = status.path.substr(status.path.find_last_of("\\/") + 1);
-
-	if (status.active)
-	{
-		if (ImGui::Button("Stop recording", ImVec2(150.0f, 0.0f)))
-			StopRecording();
-
-		const double seconds = (status.sampling_rate > 0.0f)
-			? (double)status.sample_count / (double)status.sampling_rate
-			: 0.0;
-
-		ImGui::SameLine();
-		ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "REC  %.1f s", seconds);
-		ImGui::Text("%s", name.c_str());
-		ImGui::TextDisabled("%llu samples @ %.0f Hz", status.sample_count, status.sampling_rate);
-	}
-	else
-	{
-		if (ImGui::Button("Start recording", ImVec2(150.0f, 0.0f)))
-			StartRecording();
-
-		if (name.empty())
-			ImGui::TextDisabled("%s", RECORD_DIR);
-		else
-			ImGui::TextDisabled("last: %s (%llu samples)", name.c_str(), status.sample_count);
-	}
+// Elo eszkoznel nincs szunet: az eszkoz folyamatosan kuld, a megallitott
+// feldolgozas csak eldobott mintakat vagy felgyulo eszkozpuffert jelentene.
+// Csak a rogzitett (CSV) es a szintetikus (TEST) forras szuneteltetheto.
+static bool SourceSupportsPause(Source source)
+{
+	return source == Source::CSV || source == Source::TEST;
 }
 
 static constexpr float PLOT_HEIGHT = 200.0f;
@@ -283,6 +354,68 @@ static void SetupNextPlotView(bool display_window_changed)
 	{
 		ImPlot::SetNextAxesToFit();
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Beallasi szakasz es tengelyrogzites.
+//
+// Egy munkamenet elejen a puffer elejere a szurok beallasi tranziense es a nyers
+// jel indulasi ugrasa kerul (a teszt-CSV elso soraiban pl. 100 000 uV korul).
+// Az auto-fit erre all ra, es a valodi jel lapos vonalla zsugorodik. A tranziens
+// az elso ablak vegeig bent marad a korpufferben, ezert nem eleg a beallasi
+// masodpercre vedekezni: az ELSO ablakban rogzitjuk a tengelyt, meghozza a
+// beallasi szakaszon TULI mintak tartomanyahoz. A masodik ablaktol a tranziens
+// mar felul lett irva, ott mehet a szokasos auto-fit.
+// ---------------------------------------------------------------------------
+static constexpr float SETTLING_SEC = 2.0f;
+
+static int SettlingSampleCount()
+{
+	return std::min((int)(FS * SETTLING_SEC), fft_sample_size / 2);
+}
+
+template <typename T>
+static bool ComputeSettledRange(const std::vector<T>& data, int write_index, double& out_min, double& out_max)
+{
+	const int begin = SettlingSampleCount();
+	const int end = std::min((int)data.size(), write_index);
+	if (end - begin < 2)
+		return false;
+
+	T lo = data[begin];
+	T hi = data[begin];
+	for (int i = begin + 1; i < end; ++i)
+	{
+		lo = std::min(lo, data[i]);
+		hi = std::max(hi, data[i]);
+	}
+
+	if (!(hi > lo))
+		return false;
+
+	const double margin = (double)(hi - lo) * 0.1;
+	out_min = (double)lo - margin;
+	out_max = (double)hi + margin;
+	return true;
+}
+
+// A fuggoleges tengelyt az elso ablakban rogziti, kesobb auto-fit-et hasznal.
+// BeginPlot utan, a rajzolas elott hivando. Igazzal ter vissza, ha rogzitett.
+template <typename T>
+static bool SetupSignalAxes(const char* x_label, const char* y_label,
+	const std::vector<T>& data, int display_iteration, int write_index)
+{
+	double lo = 0.0;
+	double hi = 0.0;
+	const bool fixed_y = (display_iteration == 0) && ComputeSettledRange(data, write_index, lo, hi);
+
+	ImPlot::SetupAxes(x_label, y_label, PLOT_AXIS_FLAGS,
+		fixed_y ? ImPlotAxisFlags_None : PLOT_AXIS_FLAGS);
+
+	if (fixed_y)
+		ImPlot::SetupAxisLimits(ImAxis_Y1, lo, hi, ImPlotCond_Always);
+
+	return fixed_y;
 }
 
 // Piros fuggoleges vonal: a korpufferben eppen ott tart a kiiras.
@@ -326,6 +459,74 @@ static const char* SourceName(Source source)
 	case Source::TEST:     return "Test signal";
 	default:               return "?";
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Media-gombok. Az ImGui alap fontja (ProggyClean) csak ASCII, a Unicode media
+// jelek (U+25B6 stb.) nem lennenek benne, ezert az ikonokat magunk rajzoljuk az
+// ImDrawList primitivjeivel. Igy nem fuggunk rendszerfonttol es DPI-n is eles.
+// ---------------------------------------------------------------------------
+enum class MediaIcon { Play, Pause, Stop, Record, RecordStop };
+
+static constexpr float MEDIA_BUTTON_SIZE = 30.0f;
+
+static bool MediaButton(const char* id, MediaIcon icon, bool enabled, const char* tooltip)
+{
+	const ImVec2 size(MEDIA_BUTTON_SIZE, MEDIA_BUTTON_SIZE);
+	const ImVec2 origin = ImGui::GetCursorScreenPos();
+
+	if (!enabled)
+		ImGui::BeginDisabled();
+
+	const bool pressed = ImGui::InvisibleButton(id, size);
+	const bool hovered = ImGui::IsItemHovered();
+	const bool held = ImGui::IsItemActive();
+	// Tiltott gombnal is jarjon a tooltip: ott a legfontosabb megmondani, miert tiltott.
+	const bool hovered_for_tip = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+
+	ImDrawList* draw = ImGui::GetWindowDrawList();
+	const ImU32 frame = ImGui::GetColorU32(held ? ImGuiCol_ButtonActive
+		: hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+	draw->AddRectFilled(origin, ImVec2(origin.x + size.x, origin.y + size.y), frame, 4.0f);
+
+	const float cx = origin.x + size.x * 0.5f;
+	const float cy = origin.y + size.y * 0.5f;
+	const float r = size.x * 0.25f;
+
+	const ImU32 mark = enabled ? IM_COL32(236, 236, 236, 255) : IM_COL32(110, 115, 125, 255);
+	const ImU32 red = enabled ? IM_COL32(232, 62, 62, 255) : IM_COL32(120, 70, 70, 255);
+
+	switch (icon)
+	{
+	case MediaIcon::Play:
+		draw->AddTriangleFilled(ImVec2(cx - r * 0.65f, cy - r),
+			ImVec2(cx + r, cy),
+			ImVec2(cx - r * 0.65f, cy + r), mark);
+		break;
+	case MediaIcon::Pause:
+		draw->AddRectFilled(ImVec2(cx - r * 0.8f, cy - r), ImVec2(cx - r * 0.2f, cy + r), mark);
+		draw->AddRectFilled(ImVec2(cx + r * 0.2f, cy - r), ImVec2(cx + r * 0.8f, cy + r), mark);
+		break;
+	case MediaIcon::Stop:
+		draw->AddRectFilled(ImVec2(cx - r * 0.85f, cy - r * 0.85f),
+			ImVec2(cx + r * 0.85f, cy + r * 0.85f), mark);
+		break;
+	case MediaIcon::Record:
+		draw->AddCircleFilled(ImVec2(cx, cy), r, red, 28);
+		break;
+	case MediaIcon::RecordStop:
+		draw->AddRectFilled(ImVec2(cx - r * 0.85f, cy - r * 0.85f),
+			ImVec2(cx + r * 0.85f, cy + r * 0.85f), red);
+		break;
+	}
+
+	if (!enabled)
+		ImGui::EndDisabled();
+
+	if (hovered_for_tip && tooltip != nullptr)
+		ImGui::SetTooltip("%s", tooltip);
+
+	return pressed;
 }
 
 // Egy sav 8 csatornaja egyseges racsban, kozos idotengellyel.
@@ -380,7 +581,7 @@ static void DrawChannelGrid(const char* grid_id, SharedData& source, const char*
 			SetupNextPlotView(display_window_changed);
 			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), PLOT_FLAGS))
 			{
-				ImPlot::SetupAxes("sec", y_label, PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+				SetupSignalAxes("sec", y_label, local_data[ch], iteration, local_index);
 				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 				ImPlot::PlotLine(plot_title.c_str(), local_data[ch].data(), (int)local_data[ch].size(),
 					DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
@@ -461,7 +662,7 @@ static void DrawOccipitalAlpha()
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
 	if (ImPlot::BeginPlot("Occipital Alpha RMS (CH6-CH7-CH8)", ImVec2(-1, -1), PLOT_FLAGS))
 	{
-		ImPlot::SetupAxes("sec", "uV", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+		SetupSignalAxes("sec", "uV", occ_alpha_rms, iteration, local_index);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		ImPlot::PlotLine("Occ Alpha RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
@@ -492,7 +693,7 @@ static void DrawThetaBetaRatio()
 	SetupNextPlotView(HasDisplayWindowChanged("##theta_beta_tab", iteration));
 	if (ImPlot::BeginPlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", ImVec2(-1, -1), PLOT_FLAGS))
 	{
-		ImPlot::SetupAxes("sec", "theta/beta", PLOT_AXIS_FLAGS, PLOT_AXIS_FLAGS);
+		SetupSignalAxes("sec", "theta/beta", local_ratio, iteration, local_index);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		ImPlot::PlotLine("Theta/Beta", local_ratio.data(), (int)local_ratio.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
@@ -502,18 +703,6 @@ static void DrawThetaBetaRatio()
 }
 
 // A rogzites sajat kis kerete, a fo ablak folott.
-static void DrawRecordingWindow()
-{
-	const ImGuiViewport* viewport = ImGui::GetMainViewport();
-	ImGui::SetNextWindowPos(
-		ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - 300.0f, viewport->WorkPos.y + 40.0f),
-		ImGuiCond_FirstUseEver);
-
-	ImGui::Begin("Recording", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-	DrawRecordingControls();
-	ImGui::End();
-}
-
 class MyApp : public App
 {
 public:
@@ -522,6 +711,9 @@ public:
 
 	void StartUp()
 	{
+		const std::string default_path = DEFAULT_CSV_FILE_PATH;
+		const size_t copied = default_path.copy(csv_path, sizeof(csv_path) - 1);
+		csv_path[copied] = '\0';
 	}
 
 	void Update()
@@ -539,7 +731,6 @@ public:
 		else if (evaluate)
 		{
 			DrawMeasurementWindow();
-			DrawRecordingWindow();
 		}
 
 		std::this_thread::sleep_for(std::chrono::duration<double>(targetFrameTime));
@@ -548,17 +739,36 @@ public:
 private:
 	void DrawStartWindow()
 	{
-		ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_FirstUseEver);
 		ImGui::Begin("Inicialization", &show_main_window);
 
-		ImGui::Text("Source: %s", SourceName(g_source));
+		// A sorrendnek egyeznie kell a Source enum sorrendjevel.
+		static const char* const kSourceNames[] = { "Unicorn", "MindRove", "CSV", "Test signal" };
+
+		int source_index = (int)selected_source;
+		ImGui::SetNextItemWidth(220.0f);
+		if (ImGui::Combo("Source", &source_index, kSourceNames, IM_ARRAYSIZE(kSourceNames)))
+			selected_source = (Source)source_index;
+
+		if (selected_source == Source::CSV)
+		{
+			ImGui::SetNextItemWidth(-1.0f);
+			ImGui::InputText("##csv_path", csv_path, IM_ARRAYSIZE(csv_path));
+			ImGui::TextDisabled("A munkakonyvtarhoz kepest relativ ut is jo.");
+		}
+
 		ImGui::Separator();
 
 		if (ImGui::Button("Begin", ImVec2(100.0f, 50.0f)))
 		{
+			StartAcquisition(selected_source, csv_path);
 			evaluate = true;
 			show_main_window = false;
 		}
+
+		const std::string error = CurrentError();
+		if (!error.empty())
+			ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", error.c_str());
 
 		ImGui::End();
 	}
@@ -576,8 +786,111 @@ private:
 			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
 			ImGuiWindowFlags_NoNavFocus);
 
+		const Source source = CurrentSource();
+		const bool acquiring = g_acq_running.load();
+		const bool paused = g_acq_paused.load();
+		const bool can_pause = SourceSupportsPause(source);
+		const RecordingStatus recording = GetRecordingStatus();
+		const std::string recording_name = RecordingFileName(recording.path);
+
+		// Bal oldalt valtozatlanul a New session gomb.
+		if (ImGui::Button("New session", ImVec2(120.0f, 0.0f)))
+		{
+			StopAcquisition();
+			show_main_window = true;
+			evaluate = false;
+		}
+
+		ImGui::SameLine();
 		ImGui::TextDisabled("source: %s   fs: %.0f Hz   window: %.1f s",
-			SourceName(g_source), FS, WINDOW_SEC);
+			SourceName(source), FS, WINDOW_SEC);
+
+		// Munkamenet allapota.
+		ImGui::SameLine();
+		if (!acquiring)
+		{
+			const std::string error = CurrentError();
+			if (error.empty())
+				ImGui::TextDisabled("[stopped]");
+			else
+				ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", error.c_str());
+		}
+		else if (paused)
+		{
+			ImGui::TextDisabled("[paused]");
+		}
+		else
+		{
+			ImGui::TextDisabled("[running]");
+		}
+
+		// Rogzites allapota (korabban kulon Recording ablak volt).
+		ImGui::SameLine();
+		ImGui::TextDisabled("|");
+		ImGui::SameLine();
+		if (recording.active)
+		{
+			const double seconds = (recording.sampling_rate > 0.0f)
+				? (double)recording.sample_count / (double)recording.sampling_rate
+				: 0.0;
+			ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "REC %.1f s", seconds);
+			ImGui::SameLine();
+			ImGui::TextDisabled("%s  (%llu samples)", recording_name.c_str(), recording.sample_count);
+		}
+		else if (recording_name.empty())
+		{
+			ImGui::TextDisabled("rec -> %s", RECORD_DIR);
+		}
+		else
+		{
+			ImGui::TextDisabled("last: %s  (%llu samples)", recording_name.c_str(), recording.sample_count);
+		}
+
+		// Media-gombok a jobb felso sarokban: play/pause, stop, record.
+		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		const float group_width = MEDIA_BUTTON_SIZE * 3.0f + spacing * 2.0f;
+		ImGui::SameLine(ImGui::GetContentRegionMax().x - group_width);
+
+		// A bal oldali gomb harom allapotu, a media-lejatszok logikaja szerint:
+		//   fut es nincs szunet -> Pause
+		//   fut es szunetel     -> Continue
+		//   nem fut             -> ujrainditas az elejerol
+		if (!acquiring)
+		{
+			const char* restart_tip = can_pause ? "Replay from the beginning" : "Start session again";
+			if (MediaButton("##play", MediaIcon::Play, true, restart_tip))
+				StartAcquisition(CurrentSource(), CurrentCsvPath());
+		}
+		else if (paused)
+		{
+			if (MediaButton("##play", MediaIcon::Play, can_pause, "Continue"))
+				g_acq_paused.store(false);
+		}
+		else
+		{
+			const char* pause_tip = can_pause
+				? "Pause"
+				: "Elo eszkoznel nincs szunet - hasznald a Stop-ot";
+			if (MediaButton("##pause", MediaIcon::Pause, can_pause, pause_tip))
+				g_acq_paused.store(true);
+		}
+
+		ImGui::SameLine();
+		if (MediaButton("##stop", MediaIcon::Stop, acquiring, "Stop session"))
+			StopAcquisition();
+
+		ImGui::SameLine();
+		if (recording.active)
+		{
+			if (MediaButton("##rec", MediaIcon::RecordStop, true, "Stop recording"))
+				StopRecording();
+		}
+		else
+		{
+			if (MediaButton("##rec", MediaIcon::Record, true, "Start recording"))
+				StartRecording();
+		}
+
 		ImGui::Separator();
 
 		if (ImGui::BeginTabBar("##views"))
@@ -622,11 +935,17 @@ private:
 	bool show_demo_window = false;
 	bool show_main_window = true;
 	bool evaluate = false;
+
+	// Az Inicialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
+	Source selected_source = DEFAULT_SOURCE;
+	char csv_path[512] = {};
 };
 
-static bool Find_peak(const std::vector<float>& data, unsigned int idx) {
-	static int last_peak_idx = -1000;
-
+// A last_peak_idx a munkamenet allapotabol jon, nem fuggveny-szintu static-bol:
+// ujraindulaskor az elozo munkamenet vegen felvett index (pl. 2400) a refrakter
+// vizsgalat miatt az uj munkamenet szinte teljes elso ablakaban elnyomna a
+// csucsokat.
+static bool Find_peak(const std::vector<float>& data, unsigned int idx, int& last_peak_idx) {
 	float sample = data[idx];
 	float sample_minus1;
 	float sample_minus2;
@@ -835,6 +1154,7 @@ struct AcquisitionState
 	bool init_flag = false;
 	int phase_counter = -1;
 	int phase_shift = 0;
+	int last_peak_idx = -1000;   // csucsdetektalas refrakter ideje, munkamenetenkent
 	std::atomic<double> alpha_f{ f_alpha_center };
 	std::atomic<bool> alpha_thread_running{ false };
 	std::array<Iir::Butterworth::BandPass<4>, 8> alpha_filters;
@@ -906,20 +1226,61 @@ public:
 			return;
 
 		++emitted_;
-		const auto due = start_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-			std::chrono::duration<double>(period_ * (double)emitted_));
-		std::this_thread::sleep_until(due);
+		std::this_thread::sleep_until(DueTime());
+	}
+
+	// Szunet utan hivando: a kezdopontot ugy tolja el, hogy az eddig kibocsatott
+	// mintak epp most legyenek esedekesek. Enelkul a szunet ideje lemaradaskent
+	// jelenne meg, es a folytatas gyorsitva "utolerne".
+	void Rebase()
+	{
+		if (period_ <= 0.0)
+			return;
+
+		start_ += std::chrono::steady_clock::now() - DueTime();
 	}
 
 private:
+	std::chrono::steady_clock::time_point DueTime() const
+	{
+		return start_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+			std::chrono::duration<double>(period_ * (double)emitted_));
+	}
+
 	double period_;
 	std::chrono::steady_clock::time_point start_;
 	long long emitted_;
 };
 
+// Szunet eseten itt varakozik az akvizicios szal. Igazzal ter vissza, ha
+// tenylegesen volt szunet - ilyenkor a hivonak ujra kell alapoznia az utemezot.
+static bool WaitWhilePaused()
+{
+	if (!g_acq_paused.load())
+		return false;
+
+	while (g_acq_paused.load() && g_acq_running.load())
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+	return true;
+}
+
+// Minden munkamenet indulasakor lefut, igy az ujraindulas tisztan az elejerol
+// kezd: nem maradnak benne az elozo menet gorbei, csucsjelolesei es kurzora.
 static void InitializeAcquisitionBuffers()
 {
-	g_disp_iteration.integer = 0;
+	{
+		std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
+		g_disp_iteration.integer = 0;
+	}
+	{
+		std::lock_guard<std::mutex> int_lock(g_int.mtx);
+		g_int.integer = 0;
+	}
+	{
+		std::lock_guard<std::mutex> points_lock(g_points.mtx);
+		g_points.points.clear();
+	}
 	InitializeSharedData(g_data_raw);
 	InitializeSharedData(g_data);
 	InitializeSharedData(g_data_theta);
@@ -988,7 +1349,7 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 	}
 
 	if (state.init_flag && !state.peak_detected)
-		state.peak_detected = Find_peak(state.posterior_trace, iteration);
+		state.peak_detected = Find_peak(state.posterior_trace, iteration, state.last_peak_idx);
 
 	if (state.peak_detected)
 	{
@@ -1075,8 +1436,8 @@ static bool IsEscPressed()
 	const int key = _getch();
 	if (key == 27)
 	{
-		std::cout << "ESC pressed. Exiting loop.\n";
-		g_running = false;
+		std::cout << "ESC pressed. Stopping acquisition.\n";
+		g_acq_running.store(false);   // csak a munkamenetet allitja le, a programot nem
 		return true;
 	}
 
@@ -1107,8 +1468,7 @@ static void RunMindRoveAcquisition()
 		const std::vector<int> eeg_channels = BoardShim::get_eeg_channels(MINDROVE_BOARD_ID);
 		if (eeg_channels.size() < 8)
 		{
-			std::cerr << "MindRove board returned fewer than 8 EEG channels." << std::endl;
-			g_running = false;
+			SetAcquisitionError("MindRove board returned fewer than 8 EEG channels.");
 			return;
 		}
 
@@ -1121,7 +1481,7 @@ static void RunMindRoveAcquisition()
 
 		std::cout << "MindRove stream started." << std::endl;
 
-		while (g_running)
+		while (g_acq_running)
 		{
 			if (IsEscPressed())
 				break;
@@ -1137,7 +1497,7 @@ static void RunMindRoveAcquisition()
 			MindRoveArray<double, 2> data = board.get_board_data(samples_to_read, (int)MindRovePresets::DEFAULT_PRESET);
 			const int sample_count = data.get_size(1);
 
-			for (int sample_index = 0; sample_index < sample_count && g_running; ++sample_index)
+			for (int sample_index = 0; sample_index < sample_count && g_acq_running; ++sample_index)
 			{
 				std::array<float, 8> sample{};
 				for (int ch = 0; ch < 8; ++ch)
@@ -1156,21 +1516,19 @@ static void RunMindRoveAcquisition()
 	}
 	catch (const MindRoveException& ex)
 	{
-		std::cerr << "MindRove error: " << ex.what() << std::endl;
 		if (stream_started)
 			board.stop_stream();
 		if (session_prepared)
 			board.release_session();
-		g_running = false;
+		SetAcquisitionError(std::string("MindRove error: ") + ex.what());
 	}
 	catch (const std::exception& ex)
 	{
-		std::cerr << "MindRove std::exception: " << ex.what() << std::endl;
 		if (stream_started)
 			board.stop_stream();
 		if (session_prepared)
 			board.release_session();
-		g_running = false;
+		SetAcquisitionError(std::string("MindRove std::exception: ") + ex.what());
 	}
 }
 
@@ -1179,15 +1537,16 @@ static void RunCsvAcquisition()
 	// Rogzitett CSV: 250 Hz-es felvetel.
 	SetSamplingRate(250.0f);
 
-	std::ifstream file(CSV_FILE_PATH);
+	const std::string csv_path = CurrentCsvPath();
+
+	std::ifstream file(csv_path);
 	if (!file.is_open())
 	{
-		std::cerr << "Error opening CSV file: " << CSV_FILE_PATH << "\n";
-		g_running = false;
+		SetAcquisitionError("Error opening CSV file: " + csv_path);
 		return;
 	}
 
-	std::cout << "Reading CSV file: " << CSV_FILE_PATH << std::endl;
+	std::cout << "Reading CSV file: " << csv_path << std::endl;
 
 	AcquisitionState state(FS);
 	SamplePacer pacer(FS);
@@ -1196,8 +1555,14 @@ static void RunCsvAcquisition()
 	size_t csv_rows_skipped = 0;
 	bool first_csv_row = true;
 
-	while (g_running && std::getline(file, line))
+	while (g_acq_running)
 	{
+		if (WaitWhilePaused())
+			pacer.Rebase();
+
+		if (!g_acq_running || !std::getline(file, line))
+			break;
+
 		std::array<float, 8> sample{};
 		if (!TryParseCsvRow(line, sample))
 		{
@@ -1218,7 +1583,8 @@ static void RunCsvAcquisition()
 
 	std::cout << "CSV finished. Rows read: " << csv_rows_read
 		<< ", skipped: " << csv_rows_skipped << std::endl;
-	g_running = false;
+	// Nem allitjuk le a programot: a munkamenet veget a Data_aquisition() jelzi
+	// a g_acq_running torlesevel, a mar beolvasott adat a GUI-ban marad.
 }
 
 static void RunTestAcquisition()
@@ -1230,8 +1596,14 @@ static void RunTestAcquisition()
 	SamplePacer pacer(FS);
 	float t = 0.0f;
 
-	while (g_running)
+	while (g_acq_running)
 	{
+		if (WaitWhilePaused())
+			pacer.Rebase();
+
+		if (!g_acq_running)
+			break;
+
 		std::array<float, 8> sample{};
 
 		const float block_time = std::fmod(t, 40.0f);
@@ -1372,7 +1744,7 @@ static void RunUnicornAcquisition()
 
 			// Acquisition loop.
 			//-------------------------------------------------------------------------------------
-			while (g_running)
+			while (g_acq_running)
 			{
 				if (IsEscPressed())
 					break;
@@ -1447,7 +1819,7 @@ void Data_aquisition()
 {
 	InitializeAcquisitionBuffers();
 
-	switch (g_source)
+	switch (CurrentSource())
 	{
 	case Source::MINDROVE:
 		RunMindRoveAcquisition();   // az FS-t a get_sampling_rate szerint allitja
@@ -1463,6 +1835,10 @@ void Data_aquisition()
 		RunUnicornAcquisition();    // az FS-t a UNICORN_SAMPLING_RATE szerint allitja
 		break;
 	}
+
+	// Barhogy is ert veget (kerésre, hibaval vagy a forras kifogyasaval), innentol
+	// nincs futo munkamenet. A GUI ezt latja, es ujat lehet inditani.
+	g_acq_running.store(false);
 }
 
 // The method throws an exception and forwards the error code if something goes wrong.
@@ -1495,19 +1871,13 @@ int main(int, char**)
 	// 1 ms-os idozito-granularitas a program teljes futasara (lasd SamplePacer).
 	TimerResolutionGuard timer_resolution;
 
-	std::thread t1(Data_aquisition);
-
+	// Az akviziciot mar nem itt inditjuk: a forrast az Inicialization ablakban
+	// lehet valasztani, es a Begin gomb hivja a StartAcquisition()-t.
 	GUI11();
 
-	g_running = false;
-
-	if (t1.joinable())
-		t1.join();
-
+	g_app_running.store(false);
+	StopAcquisition();
 	StopRecording();
-
-	std::cout << "Join the Line:\n";
-	std::cout << "Wait for 5 seconds\n";
 
 	return 0;
 }
