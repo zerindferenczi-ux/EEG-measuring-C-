@@ -6,6 +6,8 @@
 #include <conio.h>
 #define NOMINMAX
 #include <windows.h>
+#include <timeapi.h>            // timeBeginPeriod/timeEndPeriod (idozito-granularitas)
+#pragma comment(lib, "winmm.lib")
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -863,6 +865,58 @@ struct AcquisitionState
 	}
 };
 
+// ---------------------------------------------------------------------------
+// Valos ideju utemezes a rogzitett (CSV) es a szintetikus (TEST) forrashoz.
+//
+// Korabban mintankent fix 4 ms-ot aludtunk. A Windows idozito-granularitasa
+// alapertelmezetten ~15,6 ms, ezert ebbol 250 Hz helyett ~64 minta/sec lett,
+// es a hiba mintankent halmozodott. Itt abszolut hataridohoz igazitunk: a
+// k-adik minta a start + k/FS idopontban esedekes. Ha lemaradtunk, a
+// sleep_until azonnal visszater es a kovetkezo mintak "utolernek", igy az
+// atlagos utem pontosan FS marad. A TimerResolutionGuard 1 ms-ra allitja a
+// granularitast, hogy az utolerés ne nagy csomagokban tortenjen.
+// ---------------------------------------------------------------------------
+class TimerResolutionGuard
+{
+public:
+	TimerResolutionGuard() : active_(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+	~TimerResolutionGuard() { if (active_) timeEndPeriod(1); }
+
+	TimerResolutionGuard(const TimerResolutionGuard&) = delete;
+	TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
+
+private:
+	bool active_;
+};
+
+class SamplePacer
+{
+public:
+	explicit SamplePacer(double sampling_rate)
+		: period_(sampling_rate > 0.0 ? 1.0 / sampling_rate : 0.0),
+		start_(std::chrono::steady_clock::now()),
+		emitted_(0)
+	{
+	}
+
+	// Egy kibocsatott minta utan hivando.
+	void WaitForNext()
+	{
+		if (period_ <= 0.0)
+			return;
+
+		++emitted_;
+		const auto due = start_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+			std::chrono::duration<double>(period_ * (double)emitted_));
+		std::this_thread::sleep_until(due);
+	}
+
+private:
+	double period_;
+	std::chrono::steady_clock::time_point start_;
+	long long emitted_;
+};
+
 static void InitializeAcquisitionBuffers()
 {
 	g_disp_iteration.integer = 0;
@@ -1136,6 +1190,7 @@ static void RunCsvAcquisition()
 	std::cout << "Reading CSV file: " << CSV_FILE_PATH << std::endl;
 
 	AcquisitionState state(FS);
+	SamplePacer pacer(FS);
 	std::string line;
 	size_t csv_rows_read = 0;
 	size_t csv_rows_skipped = 0;
@@ -1158,7 +1213,7 @@ static void RunCsvAcquisition()
 
 		ProcessSample(sample, state, false);
 
-		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+		pacer.WaitForNext();
 	}
 
 	std::cout << "CSV finished. Rows read: " << csv_rows_read
@@ -1172,6 +1227,7 @@ static void RunTestAcquisition()
 	SetSamplingRate(250.0f);
 
 	AcquisitionState state(FS);
+	SamplePacer pacer(FS);
 	float t = 0.0f;
 
 	while (g_running)
@@ -1202,7 +1258,7 @@ static void RunTestAcquisition()
 		ProcessSample(sample, state, true);
 
 		t += DT;
-		std::this_thread::sleep_for(std::chrono::milliseconds(4));
+		pacer.WaitForNext();
 	}
 }
 
@@ -1436,6 +1492,9 @@ void GUI11()
 
 int main(int, char**)
 {
+	// 1 ms-os idozito-granularitas a program teljes futasara (lasd SamplePacer).
+	TimerResolutionGuard timer_resolution;
+
 	std::thread t1(Data_aquisition);
 
 	GUI11();

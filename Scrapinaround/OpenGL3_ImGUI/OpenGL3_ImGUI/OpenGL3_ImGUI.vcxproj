@@ -70,6 +70,16 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
+  <!-- Futasideju konyvtar minden konfiguraciora. A forrasban levo relativ utvonalak
+       (CSV_FILE_PATH, RECORD_DIR) ehhez kepest oldodnak fel, ezert nem hagyhatjuk a
+       .user fajlra: az nincs verziozva (*.user a .gitignore-ban), igy friss klon utan
+       a VS a $(ProjectDir)-t hasznalna es minden relativ utvonal eltorne. -->
+  <PropertyGroup>
+    <!-- $(ProjectDir).. es nem $(SolutionDir): utobbi csak solution-on keresztul
+         van definialva, projektszinten a projektkonyvtarra esik vissza. -->
+    <LocalDebuggerWorkingDirectory>$(ProjectDir)..\</LocalDebuggerWorkingDirectory>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
@@ -108,15 +118,21 @@ xcopy /Y /D "$(ProjectDir)Unicorn\*.dll" "$(OutDir)"</Command>
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <AdditionalIncludeDirectories>$(ProjectDir)glfw-3.4.bin.WIN64\glfw-3.4.bin.WIN64\include;$(ProjectDir)ImGUI;$(ProjectDir)ImGUI\backends;$(ProjectDir)implot;$(ProjectDir)kissfft;$(ProjectDir)iir1;$(ProjectDir)Unicorn;$(ProjectDir)Mindrove\inc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- A Mindrove.lib statikus, /MT (release CRT) ellen forditva. Debugban is /MT
+           kell, kulonben LNK2038 (RuntimeLibrary / _ITERATOR_DEBUG_LEVEL eltere).
+           Ezert NDEBUG is: _DEBUG mellett az _ITERATOR_DEBUG_LEVEL 2 lenne, a lib 0. -->
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <Optimization>Disabled</Optimization>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>opengl32.lib;glfw3.lib;Unicorn.lib;mindrove.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <AdditionalLibraryDirectories>$(ProjectDir)glfw-3.4.bin.WIN64\glfw-3.4.bin.WIN64\lib-vc2022;$(ProjectDir)Unicorn;$(ProjectDir)Mindrove\lib</AdditionalLibraryDirectories>
+      <AdditionalDependencies>opengl32.lib;glfw3_mt.lib;Unicorn.lib;Mindrove.lib;BoardController.lib;DataHandler.lib;DSPFilters.lib;kissfft-double.lib;WaveLib.lib;MLModule.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(ProjectDir)glfw-3.4.bin.WIN64\glfw-3.4.bin.WIN64\lib-vc2022;$(ProjectDir)Unicorn;$(ProjectDir)Mindrove\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
     </Link>
     <PostBuildEvent>
       <Command>xcopy /Y /D "$(ProjectDir)Mindrove\lib\*.dll" "$(OutDir)"
