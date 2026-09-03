@@ -86,7 +86,7 @@ void PrintErrorMessage(int errorCode);
 
 enum class Source { UNICORN, MINDROVE, CSV, TEST };
 
-// Csak kezdoertekek: a forrast es a CSV utvonalat futasidoben az Inicialization
+// Csak kezdoertekek: a forrast es a CSV utvonalat futasidoben az Initialization
 // ablakban lehet valasztani (lasd AcquisitionSettings).
 const Source DEFAULT_SOURCE = Source::CSV;
 const char* DEFAULT_CSV_FILE_PATH = R"(..\Teszt\Peterson\Petedefocus.csv)";
@@ -945,8 +945,10 @@ public:
 private:
 	void DrawStartWindow()
 	{
-		ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_FirstUseEver);
-		ImGui::Begin("Inicialization", &show_main_window);
+		// Fix nyitomeret (nem auto-magassag), hogy a forrasvalaszto, az utvonalmezo
+		// es a ket gomb magyarazata is kifert; a felhasznalo atmeretezese megmarad.
+		ImGui::SetNextWindowSize(ImVec2(620.0f, 260.0f), ImGuiCond_FirstUseEver);
+		ImGui::Begin("Initialization", &show_main_window);
 
 		// A sorrendnek egyeznie kell a Source enum sorrendjevel.
 		static const char* const kSourceNames[] = { "Unicorn", "MindRove", "CSV", "Test signal" };
@@ -1259,7 +1261,7 @@ private:
 	bool review_mode = false;
 	const Recording* last_reviewed = nullptr;   // uj felvetelnel egyszer teljes hosszra allunk
 
-	// Az Inicialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
+	// Az Initialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
 	Source selected_source = DEFAULT_SOURCE;
 	char csv_path[512] = {};
 };
@@ -2453,7 +2455,7 @@ int main(int, char**)
 	// 1 ms-os idozito-granularitas a program teljes futasara (lasd SamplePacer).
 	TimerResolutionGuard timer_resolution;
 
-	// Az akviziciot mar nem itt inditjuk: a forrast az Inicialization ablakban
+	// Az akviziciot mar nem itt inditjuk: a forrast az Initialization ablakban
 	// lehet valasztani, es a Begin gomb hivja a StartAcquisition()-t.
 	GUI11();
 
