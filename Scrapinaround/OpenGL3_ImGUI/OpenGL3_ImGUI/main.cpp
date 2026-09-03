@@ -148,6 +148,7 @@ struct AcquisitionSettings
 	std::mutex mtx;
 	Source source = DEFAULT_SOURCE;
 	std::string csv_path = DEFAULT_CSV_FILE_PATH;
+	std::string unicorn_serial;          // az Initialization ablakban valasztott eszkoz
 	std::string last_error;
 };
 
@@ -167,7 +168,7 @@ static void StopAcquisition()
 		g_acq_thread.join();
 }
 
-static void StartAcquisition(Source source, const std::string& csv_path)
+static void StartAcquisition(Source source, const std::string& csv_path, const std::string& unicorn_serial)
 {
 	StopAcquisition();   // egy korabbi (esetleg mar befejezodott) munkamenet lezarasa
 
@@ -175,6 +176,7 @@ static void StartAcquisition(Source source, const std::string& csv_path)
 		std::lock_guard<std::mutex> lock(g_settings.mtx);
 		g_settings.source = source;
 		g_settings.csv_path = csv_path;
+		g_settings.unicorn_serial = unicorn_serial;
 		g_settings.last_error.clear();
 	}
 
@@ -193,6 +195,55 @@ static std::string CurrentCsvPath()
 {
 	std::lock_guard<std::mutex> lock(g_settings.mtx);
 	return g_settings.csv_path;
+}
+
+static std::string CurrentUnicornSerial()
+{
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	return g_settings.unicorn_serial;
+}
+
+// Parositott Unicorn eszkozok listaja. A GUI szalrol hivjuk, a Scan gombra;
+// nem folyamatosan, mert a lekerdezes eltarthat egy pillanatig.
+static std::vector<std::string> EnumerateUnicornDevices(std::string& error)
+{
+	std::vector<std::string> serials;
+	error.clear();
+
+	uint32_t count = 0;
+	int code = UNICORN_GetAvailableDevices(NULL, &count, TRUE);
+	if (code != UNICORN_ERROR_SUCCESS)
+	{
+		error = "UNICORN_GetAvailableDevices failed (code " + std::to_string(code) + ")";
+		return serials;
+	}
+
+	if (count == 0)
+	{
+		error = "No paired Unicorn device found.";
+		return serials;
+	}
+
+	std::unique_ptr<UNICORN_DEVICE_SERIAL[]> devices(new UNICORN_DEVICE_SERIAL[count]);
+	code = UNICORN_GetAvailableDevices(devices.get(), &count, TRUE);
+	if (code != UNICORN_ERROR_SUCCESS)
+	{
+		error = "UNICORN_GetAvailableDevices failed (code " + std::to_string(code) + ")";
+		return serials;
+	}
+
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		// A sorozatszam nem feltetlenul nullaval lezart, ha kitolti a mezot.
+		const char* text = devices[i];
+		size_t length = 0;
+		while (length < UNICORN_SERIAL_LENGTH_MAX && text[length] != '\0')
+			length++;
+
+		serials.push_back(std::string(text, length));
+	}
+
+	return serials;
 }
 
 static std::string CurrentError()
@@ -516,6 +567,35 @@ static void PlotWriteCursor(int write_index, int display_iteration)
 	ImPlot::PlotInfLines("current space", xs, 1, ImPlotItemFlags_NoLegend, true);
 }
 
+// CH6-CH8 atlagabol csuszoablakos RMS, gorgo osszeggel: O(N) a korabbi
+// O(N * ablak) helyett. Az elo nezet ezt kepkockankent szamolta ujra, review
+// modban pedig egy hosszu felvetelen a regi valtozat hasznalhatatlan lenne.
+static void ComputeOccipitalRms(const std::array<std::vector<float>, 8>& alpha,
+	int rms_window, std::vector<float>& out_rms)
+{
+	const int size = (int)alpha[5].size();
+	out_rms.assign(size, 0.0f);
+	if (size <= 0 || rms_window <= 0)
+		return;
+
+	double sumsq = 0.0;
+	for (int i = 0; i < size; ++i)
+	{
+		const float mean = (alpha[5][i] + alpha[6][i] + alpha[7][i]) / 3.0f;
+		sumsq += (double)mean * (double)mean;
+
+		const int begin = std::max(0, i - rms_window + 1);
+		if (i - rms_window >= 0)
+		{
+			const float old_mean = (alpha[5][i - rms_window] + alpha[6][i - rms_window] + alpha[7][i - rms_window]) / 3.0f;
+			sumsq -= (double)old_mean * (double)old_mean;
+		}
+
+		const int count = i - begin + 1;
+		out_rms[i] = (count > 0) ? (float)std::sqrt(sumsq / count) : 0.0f;
+	}
+}
+
 static void RemoveChannelMean(std::array<std::vector<float>, 8>& data)
 {
 	for (int ch = 0; ch < 8; ++ch)
@@ -720,33 +800,12 @@ static void DrawOccipitalAlpha()
 		iteration = g_disp_iteration.integer;
 	}
 
-	const int size = (int)local_data[5].size();
-
-	static std::vector<float> occ_alpha;
-	if ((int)occ_alpha.size() != size)
-		occ_alpha.resize(size);
-
-	for (int i = 0; i < size; i++)
-		occ_alpha[i] = (local_data[5][i] + local_data[6][i] + local_data[7][i]) / 3.0f;
-
+	// 1 masodperces RMS ablak a forras sajat mintaveteleval. Eddig fixen 250 minta
+	// volt, ami 500 Hz-en (MindRove) fel masodpercet jelentett, holott a szandek
+	// - a komment szerint is - egy masodperc volt. Ugyanazt a kozos, gorgo
+	// osszeges valtozatot hasznaljuk, mint a review ag.
 	static std::vector<float> occ_alpha_rms;
-	occ_alpha_rms.resize(size);
-
-	const int rms_window = 250; // 1 sec @ 250 Hz
-
-	for (int i = 0; i < size; i++)
-	{
-		float sumsq = 0.0f;
-		int count = 0;
-
-		for (int k = std::max(0, i - rms_window + 1); k <= i; k++)
-		{
-			sumsq += occ_alpha[k] * occ_alpha[k];
-			count++;
-		}
-
-		occ_alpha_rms[i] = (count > 0) ? std::sqrt(sumsq / count) : 0.0f;
-	}
+	ComputeOccipitalRms(local_data, (int)FS, occ_alpha_rms);
 
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
 	if (ImPlot::BeginPlot("Occipital Alpha RMS (CH6-CH7-CH8)", ImVec2(-1, -1), PLOT_FLAGS))
@@ -801,8 +860,13 @@ static void DrawThetaBetaRatio()
 // az Y-t igen, igy nagyitaskor a fuggoleges skala a lathato reszhez igazodik.
 // ---------------------------------------------------------------------------
 static constexpr ImPlotFlags REVIEW_PLOT_FLAGS = ImPlotFlags_NoMenus;
-static constexpr ImPlotSubplotFlags REVIEW_GRID_FLAGS =
-	ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoMenus;
+
+// A LinkAllX csak egy subplot-racson belul kot ossze; itt minden review plot a
+// SetupAxisLinks-en keresztul ugyanarra a ket valtozora hivatkozik, igy az
+// idotartomany a fulek kozott is kozos marad (a Raw fulon beallitott nagyitas
+// az Alpha fulon is ervenyes). A ketto egyutt osszeakadna, ezert a LinkAllX-et
+// itt nem hasznaljuk.
+static constexpr ImPlotSubplotFlags REVIEW_GRID_FLAGS = ImPlotSubplotFlags_NoMenus;
 static constexpr int REVIEW_MAX_POINTS = 4000;   // nagysagrendileg a plot szelessege pixelben
 static constexpr int REVIEW_MAX_MARKERS = 3000;  // ennel tobb csucsjeloles amugy is olvashatatlan
 
@@ -835,11 +899,9 @@ static void PlotVisibleRange(const char* label, const std::vector<T>& data, doub
 
 static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 	const std::array<std::vector<float>, 8>& data, const char* y_label,
-	bool show_alpha_peaks, ImPlotCond fit_cond)
+	bool show_alpha_peaks, double* x_min, double* x_max)
 {
 	const double dt = 1.0 / (double)rec.sampling_rate;
-	const double duration = rec.DurationSec();
-	const double view_start = rec.ViewStartSec();
 
 	if (ImPlot::BeginSubplots(grid_id, CHANNEL_GRID_ROWS, CHANNEL_GRID_COLS, ImVec2(-1, -1), REVIEW_GRID_FLAGS))
 	{
@@ -850,7 +912,9 @@ static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), REVIEW_PLOT_FLAGS))
 			{
 				ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
-				ImPlot::SetupAxisLimits(ImAxis_X1, view_start, duration, fit_cond);
+				// Az ImPlot innen olvassa a tartomanyt, es a felhasznalo
+				// gorgetese/nagyitasa utan ide is irja vissza.
+				ImPlot::SetupAxisLinks(ImAxis_X1, x_min, x_max);
 
 				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 				PlotVisibleRange(plot_title.c_str(), data[ch], dt);
@@ -891,12 +955,12 @@ static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 
 template <typename T>
 static void DrawReviewSinglePlot(const char* plot_title, const char* y_label,
-	const std::vector<T>& data, double sampling_rate, double duration, double view_start, ImPlotCond fit_cond)
+	const std::vector<T>& data, double sampling_rate, double* x_min, double* x_max)
 {
 	if (ImPlot::BeginPlot(plot_title, ImVec2(-1, -1), REVIEW_PLOT_FLAGS))
 	{
 		ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
-		ImPlot::SetupAxisLimits(ImAxis_X1, view_start, duration, fit_cond);
+		ImPlot::SetupAxisLinks(ImAxis_X1, x_min, x_max);
 
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		PlotVisibleRange(plot_title, data, 1.0 / sampling_rate);
@@ -964,12 +1028,48 @@ private:
 			ImGui::InputText("##csv_path", csv_path, IM_ARRAYSIZE(csv_path));
 			ImGui::TextDisabled("A munkakonyvtarhoz kepest relativ ut is jo.");
 		}
+		else if (selected_source == Source::UNICORN)
+		{
+			if (ImGui::Button("Scan", ImVec2(90.0f, 0.0f)))
+			{
+				unicorn_devices = EnumerateUnicornDevices(unicorn_scan_error);
+				unicorn_device_index = 0;
+			}
+
+			ImGui::SameLine();
+
+			if (!unicorn_devices.empty())
+			{
+				ImGui::SetNextItemWidth(220.0f);
+				const char* current = unicorn_devices[unicorn_device_index].c_str();
+				if (ImGui::BeginCombo("Device", current))
+				{
+					for (int i = 0; i < (int)unicorn_devices.size(); ++i)
+					{
+						const bool selected = (i == unicorn_device_index);
+						if (ImGui::Selectable(unicorn_devices[i].c_str(), selected))
+							unicorn_device_index = i;
+						if (selected)
+							ImGui::SetItemDefaultFocus();
+					}
+					ImGui::EndCombo();
+				}
+			}
+			else if (!unicorn_scan_error.empty())
+			{
+				ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s", unicorn_scan_error.c_str());
+			}
+			else
+			{
+				ImGui::TextDisabled("Scan: a parositott eszkozok listazasa");
+			}
+		}
 
 		ImGui::Separator();
 
 		if (ImGui::Button("Begin", ImVec2(100.0f, 50.0f)))
 		{
-			StartAcquisition(selected_source, csv_path);
+			StartAcquisition(selected_source, csv_path, SelectedUnicornSerial());
 			evaluate = true;
 			review_mode = false;
 			show_main_window = false;
@@ -1049,9 +1149,15 @@ private:
 		ImGui::TextDisabled("huzas = gorgetes, goergo = nagyitas");
 
 		// Uj felvetelnel egyszer a teljes hosszra allunk, utana a felhasznaloe a nezet.
+		// A kozos idotartomanyt uj felvetelnel es a Fit gombra allitjuk vissza a
+		// teljes hosszra; kozben az ImPlot irja, ahogy gorgetsz/nagyitasz.
 		const bool new_recording = (rec.get() != last_reviewed);
 		last_reviewed = rec.get();
-		const ImPlotCond fit_cond = (fit_pressed || new_recording) ? ImPlotCond_Always : ImPlotCond_Once;
+		if (fit_pressed || new_recording)
+		{
+			review_x_min = rec->ViewStartSec();
+			review_x_max = rec->DurationSec();
+		}
 
 		ImGui::Separator();
 
@@ -1059,34 +1165,34 @@ private:
 		{
 			if (ImGui::BeginTabItem("Raw"))
 			{
-				DrawReviewChannelGrid("##rv_raw", *rec, rec->raw, "microV (DC removed)", false, fit_cond);
+				DrawReviewChannelGrid("##rv_raw", *rec, rec->raw, "microV (DC removed)", false, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
 			{
-				DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, fit_cond);
+				DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Theta 4-7 Hz"))
 			{
-				DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, fit_cond);
+				DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Beta 13-30 Hz"))
 			{
-				DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, fit_cond);
+				DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Occipital Alpha"))
 			{
 				DrawReviewSinglePlot("Occipital Alpha RMS (CH6-CH7-CH8)", "uV",
-					rec->occipital_rms, (double)rec->sampling_rate, rec->DurationSec(), rec->ViewStartSec(), fit_cond);
+					rec->occipital_rms, (double)rec->sampling_rate, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 			if (ImGui::BeginTabItem("Theta/Beta Ratio"))
 			{
 				DrawReviewSinglePlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", "theta/beta",
-					rec->ratio, (double)rec->sampling_rate, rec->DurationSec(), rec->ViewStartSec(), fit_cond);
+					rec->ratio, (double)rec->sampling_rate, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 
@@ -1182,7 +1288,7 @@ private:
 		{
 			const char* restart_tip = can_pause ? "Replay from the beginning" : "Start session again";
 			if (MediaButton("##play", MediaIcon::Play, true, restart_tip))
-				StartAcquisition(CurrentSource(), CurrentCsvPath());
+				StartAcquisition(CurrentSource(), CurrentCsvPath(), CurrentUnicornSerial());
 		}
 		else if (paused)
 		{
@@ -1261,9 +1367,27 @@ private:
 	bool review_mode = false;
 	const Recording* last_reviewed = nullptr;   // uj felvetelnel egyszer teljes hosszra allunk
 
+	// A review fulek kozos idotartomanya. Minden review plot erre a ket valtozora
+	// hivatkozik SetupAxisLinks-szel, igy a nagyitas a fulek kozott is megmarad.
+	double review_x_min = 0.0;
+	double review_x_max = 0.0;
+
 	// Az Initialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
 	Source selected_source = DEFAULT_SOURCE;
 	char csv_path[512] = {};
+
+	// Unicorn eszkozvalasztas (Scan gomb toltl fel).
+	std::vector<std::string> unicorn_devices;
+	int unicorn_device_index = 0;
+	std::string unicorn_scan_error;
+
+	std::string SelectedUnicornSerial() const
+	{
+		if (unicorn_device_index < 0 || unicorn_device_index >= (int)unicorn_devices.size())
+			return std::string();
+
+		return unicorn_devices[unicorn_device_index];
+	}
 };
 
 // A last_peak_idx a munkamenet allapotabol jon, nem fuggveny-szintu static-bol:
@@ -1509,35 +1633,6 @@ static void UpdateThetaBetaRatio(
 	std::lock_guard<std::mutex> ratio_lock(g_theta_beta_ratio.mtx);
 	if (output_index >= 0 && output_index < (int)g_theta_beta_ratio.points.size())
 		g_theta_beta_ratio.points[output_index] = ratio;
-}
-
-// CH6-CH8 atlagabol csuszoablakos RMS, gorgo osszeggel: O(N) a korabbi
-// O(N * ablak) helyett. Az elo nezet ezt kepkockankent szamolta ujra, review
-// modban pedig egy hosszu felvetelen a regi valtozat hasznalhatatlan lenne.
-static void ComputeOccipitalRms(const std::array<std::vector<float>, 8>& alpha,
-	int rms_window, std::vector<float>& out_rms)
-{
-	const int size = (int)alpha[5].size();
-	out_rms.assign(size, 0.0f);
-	if (size <= 0 || rms_window <= 0)
-		return;
-
-	double sumsq = 0.0;
-	for (int i = 0; i < size; ++i)
-	{
-		const float mean = (alpha[5][i] + alpha[6][i] + alpha[7][i]) / 3.0f;
-		sumsq += (double)mean * (double)mean;
-
-		const int begin = std::max(0, i - rms_window + 1);
-		if (i - rms_window >= 0)
-		{
-			const float old_mean = (alpha[5][i - rms_window] + alpha[6][i - rms_window] + alpha[7][i - rms_window]) / 3.0f;
-			sumsq -= (double)old_mean * (double)old_mean;
-		}
-
-		const int count = i - begin + 1;
-		out_rms[i] = (count > 0) ? (float)std::sqrt(sumsq / count) : 0.0f;
-	}
 }
 
 struct AcquisitionState
@@ -2231,49 +2326,24 @@ static void RunUnicornAcquisition()
 
 	try
 	{
-		// Get available devices.
-		//-------------------------------------------------------------------------------------
-
-		// Get number of available devices.
-		unsigned int availableDevicesCount = 0;
-		errorCode = UNICORN_GetAvailableDevices(NULL, &availableDevicesCount, TRUE);
-		HandleError(errorCode);
-
-		if (availableDevicesCount < 1)
+		// Az eszkozt az Initialization ablakban valasztod ki (Scan gomb), a
+		// sorozatszam a munkamenet beallitasaiban erkezik ide. Korabban itt egy
+		// std::cin >> deviceId allt: a GUI mar a meresi nezetet mutatta, mikozben
+		// a program a konzolablakra vart, ami lefagyasnak latszott.
+		const std::string serial = CurrentUnicornSerial();
+		if (serial.empty())
 		{
-			std::cout << "No device available. Please pair with a Unicorn device first.";
-			errorCode = UNICORN_ERROR_GENERAL_ERROR;
-			HandleError(errorCode);
+			SetAcquisitionError("No Unicorn device selected. Press Scan in the Initialization window.");
+			return;
 		}
-
-		//Get available device serials.
-		UNICORN_DEVICE_SERIAL* availableDevices = new UNICORN_DEVICE_SERIAL[availableDevicesCount];
-		errorCode = UNICORN_GetAvailableDevices(availableDevices, &availableDevicesCount, TRUE);
-		HandleError(errorCode);
-
-		//Print available device serials.
-		std::cout << "Available devices:" << std::endl;
-		for (unsigned int i = 0; i < availableDevicesCount; i++)
-		{
-			std::cout << "#" << i << ": " << availableDevices[i] << std::endl;
-		}
-
-		// Request device selection.
-		std::cout << "\nSelect device by ID #";
-		unsigned int deviceId;
-		std::cin >> deviceId;
-		if (deviceId >= availableDevicesCount || deviceId < 0)
-			errorCode = UNICORN_ERROR_GENERAL_ERROR;
-
-		HandleError(errorCode);
 
 		// Open selected device.
 		//-------------------------------------------------------------------------------------
-		std::cout << "Trying to connect to '" << availableDevices[deviceId] << "'." << std::endl;
-		errorCode = UNICORN_OpenDevice(availableDevices[deviceId], &deviceHandle);
+		std::cout << "Trying to connect to '" << serial << "'." << std::endl;
+		errorCode = UNICORN_OpenDevice(serial.c_str(), &deviceHandle);
 
 		HandleError(errorCode);
-		std::cout << "Connected to '" << availableDevices[deviceId] << "'." << std::endl;
+		std::cout << "Connected to '" << serial << "'." << std::endl;
 		std::cout << "Device Handle: " << deviceHandle << std::endl;
 
 
@@ -2374,12 +2444,6 @@ static void RunUnicornAcquisition()
 			acquisitionBuffer = NULL;
 		}
 
-		// Free memory of the device buffer if necessary.
-		if (availableDevices != NULL)
-		{
-			delete[] availableDevices;
-			availableDevices = NULL;
-		}
 
 		// Close device.
 		//-------------------------------------------------------------------------------------
