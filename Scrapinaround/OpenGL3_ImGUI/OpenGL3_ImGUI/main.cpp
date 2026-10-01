@@ -76,6 +76,14 @@ const double PI = 3.14159265358979323846;
 // dolgozik, ezert a 20-240 Hz-es savbol center = 130, width = 220 lesz. A felso
 // elt futasidoben a Nyquist ala huzzuk, mert alacsonyabb mintavetelnel (pl. egy
 // 250 Hz-es felvetel visszajatszasakor) a 240 Hz mar ervenytelen lenne.
+// Eloszures (minden forrasra kozos). A rogzites ettol fuggetlen: a RecordSample
+// tovabbra is a NYERS mintat irja ki, igy barmelyik felvetel utolag mas
+// szuressel is ujra feldolgozhato.
+const double f_pre_highpass = 1.0;        // EEG: lassu alapvonal-vandorlas ellen
+const double f_pre_highpass_emg = 20.0;   // EMG modban az izomjel savja lentebb nem er
+const double f_pre_notch_width = 2.0;     // halozati notch savszelessege
+const int PRE_MAX_NOTCH = 2;              // 50 es 100 Hz, ha a Nyquist engedi
+
 const double f_emg_low = 20.0;
 const double f_emg_high = 240.0;
 const double f_emg_notch_width = 4.0;     // halozati notch savszelessege
@@ -123,6 +131,59 @@ static const char* MindRoveDeviceName(MindRoveDevice device)
 	return (device == MindRoveDevice::ARMBAND) ? "armband" : "arc";
 }
 
+// ---------------------------------------------------------------------------
+// TODO(arc): ellenorizd az elrendezest - jobb kez okolbe szoritasa a C3-on
+// csokkenti a mu-t.
+//
+// Az arc elektroda-kiosztasa sem az SDK-bol, sem a gyarto publikus doksijabol
+// nem derul ki: a board ID kozos az armbanddel ("MindRove Wifi/ARB-ARC"), a
+// termekleiras pedig csak annyit mond, hogy "6+2 channel EEG headset" - a
+// pozicionevek (C3/Cz/C4 stb.) es a sorrend nincs megadva. Az alabbi listak
+// ezert FELTETELEZESEK. Ha a kezi teszt mast mutat, itt kell atirni oket.
+// ---------------------------------------------------------------------------
+const int ARC_ACTIVE_CHANNELS = 6;                              // "6+2 channel" headset
+const int ARC_MU_CHANNELS[] = { 0, 2, 4 };                      // C3 / Cz / C4 feltetelezve
+const int ARC_RATIO_CHANNELS[] = { 0, 2, 4 };
+
+// A mu-ritmus savja (8-13 Hz) szelesebb, mint a klasszikus alfa-szuroe.
+const double f_mu_center = 10.5;
+const double f_mu_width = 5.0;
+const double f_mu_low = 8.0;
+const double f_mu_high = 13.0;
+
+// A csatornak szerepe eszkozonkent. A munkamenet indulasakor dol el, utana nem
+// valtozik; a GUI szal csak olvassa.
+struct ChannelProfile
+{
+	int active_count = 8;
+	std::array<std::string, 8> names;
+	std::vector<int> alpha_channels;      // alfa/mu RMS es csucsdetektalas forrasa
+	std::vector<int> ratio_channels;      // theta/beta arany forrasa
+	std::string alpha_label = "Occipital Alpha";
+	std::string alpha_plot_title = "Occipital Alpha RMS (CH6-CH8)";
+	std::string ratio_plot_title = "Theta/Beta Power Ratio (CH1, CH3, CH5)";
+	bool is_central_mu = false;
+
+	double alpha_center = (double)f_alpha_center;
+	double alpha_width = (double)filter_with;
+	double alpha_search_low = (double)f_alpha_low;
+	double alpha_search_high = (double)f_alpha_high;
+
+	std::string JoinNames(const std::vector<int>& channels) const
+	{
+		std::string text;
+		for (size_t i = 0; i < channels.size(); ++i)
+		{
+			if (i > 0)
+				text += ", ";
+
+			if (channels[i] >= 0 && channels[i] < 8)
+				text += names[channels[i]];
+		}
+		return text;
+	}
+};
+
 // Csak kezdoertekek: a forrast es a CSV utvonalat futasidoben az Initialization
 // ablakban lehet valasztani (lasd AcquisitionSettings).
 const Source DEFAULT_SOURCE = Source::CSV;
@@ -152,8 +213,89 @@ SharedData g_data_raw;
 SharedData g_data;
 SharedData g_data_theta;
 SharedData g_data_beta;
+SharedData g_data_pre;            // eloszurt jel (HP + notch + CAR)
 SharedData g_data_emg_filtered;   // armband: savszurt + notch-olt jel
 SharedData g_data_emg_rms;        // armband: RMS burkolo
+
+// Eloszures kapcsoloi. A GUI szal irja, az akvizicios szal mintankent olvassa.
+// A szurok MINDIG futnak, a kapcsolo csak azt donti el, hogy a kimenetuk vagy a
+// bemenetuk megy tovabb - igy be/kikapcsolaskor nincs uj beallasi tranziens,
+// mert a szuro allapota vegig friss marad.
+std::atomic<bool> g_pre_highpass{ true };
+std::atomic<bool> g_pre_notch{ true };
+std::atomic<bool> g_pre_car{ false };
+
+// Az alapertelmezett (Unicorn/CSV/Test) profil: a mostani viselkedes.
+static ChannelProfile MakeDefaultProfile()
+{
+	ChannelProfile profile;
+	profile.active_count = 8;
+	for (int ch = 0; ch < 8; ++ch)
+		profile.names[ch] = "Ch" + std::to_string(ch + 1);
+
+	profile.alpha_channels = { 5, 6, 7 };
+	profile.ratio_channels = { 0, 2, 4 };
+	profile.alpha_label = "Occipital Alpha";
+	profile.alpha_plot_title = "Occipital Alpha RMS (CH6-CH8)";
+	profile.ratio_plot_title = "Theta/Beta Power Ratio (CH1, CH3, CH5)";
+	profile.is_central_mu = false;
+	return profile;
+}
+
+// arc: nincs occipitalis elektroda, ezert a kozponti mu-ritmust nezzuk.
+static ChannelProfile MakeArcProfile()
+{
+	ChannelProfile profile;
+	profile.active_count = ARC_ACTIVE_CHANNELS;
+	for (int ch = 0; ch < 8; ++ch)
+		profile.names[ch] = "Ch" + std::to_string(ch + 1);
+
+	profile.alpha_channels.assign(std::begin(ARC_MU_CHANNELS), std::end(ARC_MU_CHANNELS));
+	profile.ratio_channels.assign(std::begin(ARC_RATIO_CHANNELS), std::end(ARC_RATIO_CHANNELS));
+	profile.alpha_label = "Central mu RMS";
+	profile.alpha_plot_title = "Central mu RMS (" + profile.JoinNames(profile.alpha_channels) + ")";
+	profile.ratio_plot_title = "Theta/Beta Power Ratio (" + profile.JoinNames(profile.ratio_channels) + ")";
+	profile.is_central_mu = true;
+
+	profile.alpha_center = f_mu_center;
+	profile.alpha_width = f_mu_width;
+	profile.alpha_search_low = f_mu_low;
+	profile.alpha_search_high = f_mu_high;
+	return profile;
+}
+
+// armband: az EEG-elemzes amugy is ki van kapcsolva, mind a 8 csatorna EMG.
+static ChannelProfile MakeArmbandProfile()
+{
+	ChannelProfile profile = MakeDefaultProfile();
+	profile.active_count = 8;
+	return profile;
+}
+
+static ChannelProfile MakeChannelProfile(Source source, MindRoveDevice device)
+{
+	if (source != Source::MINDROVE)
+		return MakeDefaultProfile();
+
+	return (device == MindRoveDevice::ARMBAND) ? MakeArmbandProfile() : MakeArcProfile();
+}
+
+// A profil shared_ptr mogott el: a munkamenet indulasakor cserelodik, a GUI szal
+// a zar alatt csak a mutatot veszi el, az objektumot mar szabadon olvassa.
+std::mutex g_profile_mtx;
+std::shared_ptr<const ChannelProfile> g_profile = std::make_shared<const ChannelProfile>(MakeDefaultProfile());
+
+static std::shared_ptr<const ChannelProfile> CurrentProfile()
+{
+	std::lock_guard<std::mutex> lock(g_profile_mtx);
+	return g_profile;
+}
+
+static void SetCurrentProfile(const ChannelProfile& profile)
+{
+	std::lock_guard<std::mutex> lock(g_profile_mtx);
+	g_profile = std::make_shared<const ChannelProfile>(profile);
+}
 SharedInt g_int;
 SharedInt g_disp_iteration;
 SharedVector g_points;
@@ -358,6 +500,16 @@ struct Recording
 	std::array<std::vector<float>, 8> emg_filtered;
 	std::array<std::vector<float>, 8> emg_rms;
 
+	// Eloszurt jel es a betolteskori kapcsoloallas. A kapcsolok atallitasa utan
+	// ujra kell tolteni a felvetelt, ezert a fejlecben kiirjuk, mivel keszult.
+	std::array<std::vector<float>, 8> filtered;
+	bool pre_highpass = true;
+	bool pre_notch = true;
+	bool pre_car = false;
+
+	// A felvetel sajat csatornaprofilja (a "# device=" es "# channels=" fejlecbol).
+	ChannelProfile profile;
+
 	size_t SampleCount() const { return raw[0].size(); }
 	double DurationSec() const { return sampling_rate > 0.0f ? (double)raw[0].size() / (double)sampling_rate : 0.0; }
 
@@ -505,12 +657,18 @@ static void RecordSample(const std::array<float, 8>& sample)
 	{
 		const char* device = CurrentDeviceTag();
 
+		// A CSV 8 oszlopos marad a visszafele kompatibilitas miatt; a nem hasznalt
+		// oszlopokba 0 kerul, a valodi csatornaszamot a "# channels=" adja meg.
+		const int channels = CurrentProfile()->active_count;
+
 		g_recorder.sampling_rate = FS;
 		g_recorder.file << "# fs=" << FS << "\n";
 		g_recorder.file << "# device=" << device << "\n";
+		g_recorder.file << "# channels=" << channels << "\n";
 		g_recorder.file << "EEG 1, EEG 2, EEG 3, EEG 4, EEG 5, EEG 6, EEG 7, EEG 8\n";
 		g_recorder.header_written = true;
-		std::cout << "Recording rate: " << FS << " Hz, device: " << device << std::endl;
+		std::cout << "Recording rate: " << FS << " Hz, device: " << device
+			<< ", channels: " << channels << std::endl;
 	}
 
 	char line[512];
@@ -661,24 +819,43 @@ static void PlotWriteCursor(int write_index, int display_iteration)
 // CH6-CH8 atlagabol csuszoablakos RMS, gorgo osszeggel: O(N) a korabbi
 // O(N * ablak) helyett. Az elo nezet ezt kepkockankent szamolta ujra, review
 // modban pedig egy hosszu felvetelen a regi valtozat hasznalhatatlan lenne.
-static void ComputeOccipitalRms(const std::array<std::vector<float>, 8>& alpha,
-	int rms_window, std::vector<float>& out_rms)
+// A csatornalista a profilbol jon: Unicornnal az occipitalis CH6-8, arc-nal a
+// kozponti mu-csatornak. A szamitas maga valtozatlan.
+static float AlphaGroupMean(const std::array<std::vector<float>, 8>& alpha,
+	const std::vector<int>& channels, int index)
 {
-	const int size = (int)alpha[5].size();
+	if (channels.empty())
+		return 0.0f;
+
+	double sum = 0.0;
+	for (int ch : channels)
+	{
+		if (ch >= 0 && ch < 8 && index < (int)alpha[ch].size())
+			sum += alpha[ch][index];
+	}
+
+	return (float)(sum / channels.size());
+}
+
+static void ComputeAlphaGroupRms(const std::array<std::vector<float>, 8>& alpha,
+	const std::vector<int>& channels, int rms_window, std::vector<float>& out_rms)
+{
+	const int reference = (!channels.empty() && channels[0] >= 0 && channels[0] < 8) ? channels[0] : 0;
+	const int size = (int)alpha[reference].size();
 	out_rms.assign(size, 0.0f);
-	if (size <= 0 || rms_window <= 0)
+	if (size <= 0 || rms_window <= 0 || channels.empty())
 		return;
 
 	double sumsq = 0.0;
 	for (int i = 0; i < size; ++i)
 	{
-		const float mean = (alpha[5][i] + alpha[6][i] + alpha[7][i]) / 3.0f;
+		const float mean = AlphaGroupMean(alpha, channels, i);
 		sumsq += (double)mean * (double)mean;
 
 		const int begin = std::max(0, i - rms_window + 1);
 		if (i - rms_window >= 0)
 		{
-			const float old_mean = (alpha[5][i - rms_window] + alpha[6][i - rms_window] + alpha[7][i - rms_window]) / 3.0f;
+			const float old_mean = AlphaGroupMean(alpha, channels, i - rms_window);
 			sumsq -= (double)old_mean * (double)old_mean;
 		}
 
@@ -933,11 +1110,16 @@ static void DrawChannelGrid(const char* grid_id, SharedData& source, const char*
 
 	const bool display_window_changed = HasDisplayWindowChanged(grid_id, iteration);
 
-	if (ImPlot::BeginSubplots(grid_id, CHANNEL_GRID_ROWS, CHANNEL_GRID_COLS, ImVec2(-1, -1), CHANNEL_GRID_FLAGS))
+	// arc modban csak 6 valodi csatorna van; a tobbit nem rajzoljuk ki.
+	const std::shared_ptr<const ChannelProfile> profile = CurrentProfile();
+	const int active = std::max(1, std::min(profile->active_count, 8));
+	const int rows = (active + CHANNEL_GRID_COLS - 1) / CHANNEL_GRID_COLS;
+
+	if (ImPlot::BeginSubplots(grid_id, rows, CHANNEL_GRID_COLS, ImVec2(-1, -1), CHANNEL_GRID_FLAGS))
 	{
-		for (int ch = 0; ch < 8; ++ch)
+		for (int ch = 0; ch < active; ++ch)
 		{
-			const std::string plot_title = "Ch" + std::to_string(ch + 1);
+			const std::string plot_title = profile->names[ch];
 
 			SetupNextPlotView(display_window_changed);
 			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), PLOT_FLAGS))
@@ -999,27 +1181,195 @@ static void DrawOccipitalAlpha()
 	// volt, ami 500 Hz-en (MindRove) fel masodpercet jelentett, holott a szandek
 	// - a komment szerint is - egy masodperc volt. Ugyanazt a kozos, gorgo
 	// osszeges valtozatot hasznaljuk, mint a review ag.
-	static std::vector<float> occ_alpha_rms;
-	ComputeOccipitalRms(local_data, (int)FS, occ_alpha_rms);
+	const std::shared_ptr<const ChannelProfile> profile = CurrentProfile();
 
-	// TODO(arc): csatornakiosztas ellenorzese. A CH6-8 = occipitalis felteves a
-	// Unicornra igaz; az arc csatornasorrendjerol sem az SDK, sem a gyarto
-	// publikus doksija nem ad informaciot (kozos board ID az armbanddel).
-	if (CurrentSource() == Source::MINDROVE && CurrentMindRoveDevice() == MindRoveDevice::ARC)
+	static std::vector<float> occ_alpha_rms;
+	ComputeAlphaGroupRms(local_data, profile->alpha_channels, (int)FS, occ_alpha_rms);
+
+	if (profile->is_central_mu)
 	{
+		// A kiosztas feltetelezes, ezert a nezetben is jelezzuk.
 		ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-			"arc: nincs occipitalis elektroda, a CH6-8 nem occipitalis");
+			"arc: nincs occipitalis elektroda - kozponti mu (%s), a kiosztas felteteles",
+			profile->JoinNames(profile->alpha_channels).c_str());
 	}
 
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
-	if (ImPlot::BeginPlot("Occipital Alpha RMS (CH6-CH7-CH8)", ImVec2(-1, -1), PLOT_FLAGS))
+	if (ImPlot::BeginPlot(profile->alpha_plot_title.c_str(), ImVec2(-1, -1), PLOT_FLAGS))
 	{
 		SetupSignalAxes("sec", "uV", occ_alpha_rms, iteration, local_index);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-		ImPlot::PlotLine("Occ Alpha RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
+		ImPlot::PlotLine("RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
 		PlotWriteCursor(local_index, iteration);
 		ImPlot::EndPlot();
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Spektrum-ful: csatornankent a nyers es az eloszurt jel amplitudospektruma.
+// Ezen ellenorizheto, hogy a zavar tenyleg 50 Hz-es-e, es hogy a notch kivette-e.
+//
+// Az FFT draga, ezert nem minden kepkockaban szamolunk ujra (lasd
+// SPECTRUM_REFRESH_SEC), es a puffereket a zar alatt csak kimasoljuk - maga az
+// FFT mar zar nelkul fut, a DrawChannelGrid mintajara.
+// ---------------------------------------------------------------------------
+static constexpr double SPECTRUM_REFRESH_SEC = 0.25;   // kb. 4 Hz-cel frissul
+static constexpr double SPECTRUM_MAX_HZ = 100.0;
+static constexpr float SPECTRUM_FLOOR = 1e-3f;         // log skalan a nulla nem abrazolhato
+
+// Hann-ablakos amplitudospektrum zero-padding nelkul, a find_band_f mintajara.
+static void ComputeSpectrum(const std::vector<float>& data, double fs,
+	std::vector<double>& out_freq, std::vector<double>& out_amplitude)
+{
+	out_freq.clear();
+	out_amplitude.clear();
+
+	const int n = (int)data.size();
+	if (n < 16 || fs <= 0.0)
+		return;
+
+	kiss_fft_cfg cfg = kiss_fft_alloc(n, false, nullptr, nullptr);
+	if (!cfg)
+		return;
+
+	std::vector<kiss_fft_cpx> in(n);
+	std::vector<kiss_fft_cpx> out(n);
+
+	double window_sum = 0.0;
+	for (int i = 0; i < n; ++i)
+	{
+		const double w = 0.5 * (1.0 - std::cos(2.0 * PI * i / (n - 1)));
+		window_sum += w;
+		in[i].r = (float)(data[i] * w);
+		in[i].i = 0.0f;
+	}
+
+	kiss_fft(cfg, in.data(), out.data());
+	free(cfg);
+
+	const double resolution = fs / n;
+	const int max_bin = std::min(n / 2, (int)(SPECTRUM_MAX_HZ / resolution) + 1);
+
+	// Egyoldalas amplitudo, az ablak altal okozott csillapitas korrigalasaval.
+	const double scale = (window_sum > 0.0) ? (2.0 / window_sum) : 0.0;
+
+	out_freq.reserve(max_bin);
+	out_amplitude.reserve(max_bin);
+	for (int i = 1; i < max_bin; ++i)   // a 0. bin a maradek DC, nem erdekes
+	{
+		const double magnitude = std::sqrt((double)out[i].r * out[i].r + (double)out[i].i * out[i].i);
+		out_freq.push_back(i * resolution);
+		out_amplitude.push_back(std::max((double)SPECTRUM_FLOOR, magnitude * scale));
+	}
+}
+
+static void DrawSpectrum()
+{
+	// Kepkockak kozott megorzott eredmeny: az FFT csak ritkan fut ujra.
+	static std::array<std::vector<double>, 8> raw_amplitude;
+	static std::array<std::vector<double>, 8> pre_amplitude;
+	static std::vector<double> frequency;
+	static double last_update = -1.0;
+	static float last_fs = 0.0f;
+
+	const double now = ImGui::GetTime();
+	if (last_update < 0.0 || (now - last_update) >= SPECTRUM_REFRESH_SEC || last_fs != FS)
+	{
+		last_update = now;
+		last_fs = FS;
+
+		std::array<std::vector<float>, 8> raw_data;
+		std::array<std::vector<float>, 8> pre_data;
+		{
+			std::lock_guard<std::mutex> lock(g_data_raw.mtx);
+			for (int ch = 0; ch < 8; ++ch)
+				raw_data[ch] = g_data_raw.data[ch];
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_data_pre.mtx);
+			for (int ch = 0; ch < 8; ++ch)
+				pre_data[ch] = g_data_pre.data[ch];
+		}
+
+		// A nyers jelbol a DC-t levonjuk, kulonben az elso binek mindent elnyomnanak.
+		RemoveChannelMean(raw_data);
+
+		std::vector<double> freq_tmp;
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			ComputeSpectrum(raw_data[ch], FS, freq_tmp, raw_amplitude[ch]);
+			if (ch == 0)
+				frequency = freq_tmp;
+
+			ComputeSpectrum(pre_data[ch], FS, freq_tmp, pre_amplitude[ch]);
+		}
+	}
+
+	if (frequency.empty())
+	{
+		ImGui::TextDisabled("Spektrum: meg nincs eleg adat.");
+		return;
+	}
+
+	const double max_hz = std::min((double)FS * 0.5, SPECTRUM_MAX_HZ);
+
+	const std::shared_ptr<const ChannelProfile> profile = CurrentProfile();
+	const int active = std::max(1, std::min(profile->active_count, 8));
+	const int rows = (active + CHANNEL_GRID_COLS - 1) / CHANNEL_GRID_COLS;
+
+	if (ImPlot::BeginSubplots("##spectrum_grid", rows, CHANNEL_GRID_COLS,
+		ImVec2(-1, -1), ImPlotSubplotFlags_LinkAllX | ImPlotSubplotFlags_NoMenus))
+	{
+		for (int ch = 0; ch < active; ++ch)
+		{
+			const std::string plot_title = profile->names[ch];
+
+			// Itt szandekosan nincs NoInputs: a spektrumon hasznos a nagyitas.
+			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), ImPlotFlags_NoMenus))
+			{
+				ImPlot::SetupAxes("Hz", "microV", ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+				ImPlot::SetupAxisScale(ImAxis_Y1, ImPlotScale_Log10);
+				ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, max_hz, ImPlotCond_Once);
+
+				// Alfa-sav (8-12 Hz) jelolese, hogy legyen vizualis tampont.
+				const double alpha_band[] = { (double)f_alpha_low, (double)f_alpha_high };
+				ImPlot::SetNextLineStyle(ImVec4(0.45f, 0.85f, 0.45f, 0.45f), 1.0f);
+				ImPlot::PlotInfLines("alpha", alpha_band, 2, ImPlotItemFlags_NoLegend);
+
+				// Halozati frekvencia es felharmonikusa.
+				double mains[PRE_MAX_NOTCH];
+				int mains_count = 0;
+				for (int k = 1; k <= PRE_MAX_NOTCH; ++k)
+				{
+					const double f = 50.0 * k;
+					if (f < max_hz)
+						mains[mains_count++] = f;
+				}
+				if (mains_count > 0)
+				{
+					ImPlot::SetNextLineStyle(ImVec4(0.9f, 0.5f, 0.3f, 0.45f), 1.0f);
+					ImPlot::PlotInfLines("mains", mains, mains_count, ImPlotItemFlags_NoLegend);
+				}
+
+				if (!raw_amplitude[ch].empty())
+				{
+					ImPlot::SetNextLineStyle(ImVec4(0.55f, 0.6f, 0.7f, 1.0f), 1.5f);
+					ImPlot::PlotLine("raw", frequency.data(), raw_amplitude[ch].data(),
+						(int)std::min(frequency.size(), raw_amplitude[ch].size()));
+				}
+				if (!pre_amplitude[ch].empty())
+				{
+					ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, 1.5f);
+					ImPlot::PlotLine("filtered", frequency.data(), pre_amplitude[ch].data(),
+						(int)std::min(frequency.size(), pre_amplitude[ch].size()));
+				}
+
+				ImPlot::EndPlot();
+			}
+		}
+
+		ImPlot::EndSubplots();
 	}
 }
 
@@ -1081,7 +1431,9 @@ static void DrawThetaBetaRatio()
 	}
 
 	SetupNextPlotView(HasDisplayWindowChanged("##theta_beta_tab", iteration));
-	if (ImPlot::BeginPlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", ImVec2(-1, -1), PLOT_FLAGS))
+	const std::shared_ptr<const ChannelProfile> profile = CurrentProfile();
+
+	if (ImPlot::BeginPlot(profile->ratio_plot_title.c_str(), ImVec2(-1, -1), PLOT_FLAGS))
 	{
 		SetupSignalAxes("sec", "theta/beta", local_ratio, iteration, local_index);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
@@ -1145,11 +1497,15 @@ static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 {
 	const double dt = 1.0 / (double)rec.sampling_rate;
 
-	if (ImPlot::BeginSubplots(grid_id, CHANNEL_GRID_ROWS, CHANNEL_GRID_COLS, ImVec2(-1, -1), REVIEW_GRID_FLAGS))
+	// A felvetel sajat profilja dont: arc-felvetelnel 6 csatorna, 3x2-es racs.
+	const int active = std::max(1, std::min(rec.profile.active_count, 8));
+	const int rows = (active + CHANNEL_GRID_COLS - 1) / CHANNEL_GRID_COLS;
+
+	if (ImPlot::BeginSubplots(grid_id, rows, CHANNEL_GRID_COLS, ImVec2(-1, -1), REVIEW_GRID_FLAGS))
 	{
-		for (int ch = 0; ch < 8; ++ch)
+		for (int ch = 0; ch < active; ++ch)
 		{
-			const std::string plot_title = "Ch" + std::to_string(ch + 1);
+			const std::string plot_title = rec.profile.names[ch];
 
 			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), REVIEW_PLOT_FLAGS))
 			{
@@ -1410,6 +1766,14 @@ private:
 				(unsigned long long)rec->alpha_peak_times.size());
 		}
 
+		// A kapcsolok a betolteskori allast tukrozik; atallitasuk utan ujra kell
+		// tolteni a felvetelt, ezert itt kiirjuk, mivel keszult.
+		ImGui::SameLine();
+		ImGui::TextDisabled("pre: HP %s, notch %s, CAR %s",
+			rec->pre_highpass ? "on" : "off",
+			rec->pre_notch ? "on" : "off",
+			rec->pre_car ? "on" : "off");
+
 		ImGui::SameLine();
 		const bool fit_pressed = ImGui::Button("Fit", ImVec2(70.0f, 0.0f));
 		ImGui::SameLine();
@@ -1433,6 +1797,11 @@ private:
 			if (ImGui::BeginTabItem("Raw"))
 			{
 				DrawReviewChannelGrid("##rv_raw", *rec, rec->raw, "microV (DC removed)", false, &review_x_min, &review_x_max);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Filtered"))
+			{
+				DrawReviewChannelGrid("##rv_pre", *rec, rec->filtered, "microV (pre-filtered)", false, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
 
@@ -1466,15 +1835,16 @@ private:
 					DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Occipital Alpha"))
+				// A felvetel sajat profilja adja a ful es a plot cimet.
+				if (ImGui::BeginTabItem(rec->profile.alpha_label.c_str()))
 				{
-					DrawReviewSinglePlot("Occipital Alpha RMS (CH6-CH7-CH8)", "uV",
+					DrawReviewSinglePlot(rec->profile.alpha_plot_title.c_str(), "uV",
 						rec->occipital_rms, (double)rec->sampling_rate, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Theta/Beta Ratio"))
 				{
-					DrawReviewSinglePlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", "theta/beta",
+					DrawReviewSinglePlot(rec->profile.ratio_plot_title.c_str(), "theta/beta",
 						rec->ratio, (double)rec->sampling_rate, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
@@ -1559,6 +1929,23 @@ private:
 			ImGui::TextDisabled("last: %s  (%llu samples)", recording_name.c_str(), recording.sample_count);
 		}
 
+		// Eloszures kapcsoloi. A szurok futnak akkor is, ha ki vannak kapcsolva,
+		// ezert az atkapcsolas nem okoz tranzienst.
+		ImGui::SameLine();
+		ImGui::TextDisabled("|");
+		ImGui::SameLine();
+		bool highpass = g_pre_highpass.load();
+		if (ImGui::Checkbox("HP 1 Hz", &highpass))
+			g_pre_highpass.store(highpass);
+		ImGui::SameLine();
+		bool notch = g_pre_notch.load();
+		if (ImGui::Checkbox("Notch 50 Hz", &notch))
+			g_pre_notch.store(notch);
+		ImGui::SameLine();
+		bool car = g_pre_car.load();
+		if (ImGui::Checkbox("CAR", &car))
+			g_pre_car.store(car);
+
 		// Media-gombok a jobb felso sarokban: play/pause, stop, record.
 		const float spacing = ImGui::GetStyle().ItemSpacing.x;
 		const float group_width = MEDIA_BUTTON_SIZE * 3.0f + spacing * 2.0f;
@@ -1615,6 +2002,16 @@ private:
 				DrawChannelGrid("##raw_grid", g_data_raw, "microV (DC removed)", true, false);
 				ImGui::EndTabItem();
 			}
+			if (ImGui::BeginTabItem("Filtered"))
+			{
+				DrawChannelGrid("##pre_grid", g_data_pre, "microV (pre-filtered)", false, false);
+				ImGui::EndTabItem();
+			}
+			if (ImGui::BeginTabItem("Spectrum"))
+			{
+				DrawSpectrum();
+				ImGui::EndTabItem();
+			}
 
 			if (emg_mode)
 			{
@@ -1651,7 +2048,8 @@ private:
 					DrawChannelGrid("##beta_grid", g_data_beta, "microV", false, false);
 					ImGui::EndTabItem();
 				}
-				if (ImGui::BeginTabItem("Occipital Alpha"))
+				// A ful neve a profilbol: arc-nal "Central mu RMS".
+				if (ImGui::BeginTabItem(CurrentProfile()->alpha_label.c_str()))
 				{
 					DrawOccipitalAlpha();
 					ImGui::EndTabItem();
@@ -1705,7 +2103,7 @@ private:
 // ujraindulaskor az elozo munkamenet vegen felvett index (pl. 2400) a refrakter
 // vizsgalat miatt az uj munkamenet szinte teljes elso ablakaban elnyomna a
 // csucsokat.
-static bool Find_peak(const std::vector<float>& data, unsigned int idx, int& last_peak_idx) {
+static bool Find_peak(const std::vector<float>& data, unsigned int idx, int& last_peak_idx, int refractory_samples) {
 	float sample = data[idx];
 	float sample_minus1;
 	float sample_minus2;
@@ -1725,7 +2123,8 @@ static bool Find_peak(const std::vector<float>& data, unsigned int idx, int& las
 	}
 
 	const float amplitude_threshold = 10.0f;
-	const int refractory_samples = 12; // kb. 48 ms @ 250 Hz
+	// A refrakter ido a hivotol jon, mintavetelbol szamolva (~48 ms). Korabban
+	// fixen 12 minta volt, ami csak 250 Hz-en adott 48 ms-ot; 500 Hz-en 24-et.
 
 	bool is_peak = (sample_minus1 > sample_minus2 &&
 		sample_minus1 > sample &&
@@ -1808,8 +2207,8 @@ static double find_band_f(const std::vector<float>& ext_data, double fs, double 
 	return band_f;
 }
 
-static double find_alpha_f(const std::vector<float>& ext_data, double fs) {
-	return find_band_f(ext_data, fs, f_alpha_low, f_alpha_high, "Alpha");
+static double find_alpha_f(const std::vector<float>& ext_data, double fs, double band_low, double band_high) {
+	return find_band_f(ext_data, fs, band_low, band_high, "Alpha");
 }
 
 static double find_theta_f(const std::vector<float>& ext_data, double fs) {
@@ -1887,6 +2286,7 @@ static void InitializeSharedVector(SharedVector& target)
 // A theta/beta arany szamitasa. Onmagaban nem ir sehova, igy az elo akvizicio es
 // a felvetel-visszanezes ugyanazt a kepletet hasznalja.
 static double ComputeThetaBetaRatio(
+	const std::vector<int>& ratio_channels,
 	const std::array<float, 8>& theta_sample,
 	const std::array<float, 8>& beta_sample,
 	std::array<double, 250>& theta_power_window,
@@ -1898,14 +2298,19 @@ static double ComputeThetaBetaRatio(
 {
 	double theta_power = 0.0;
 	double beta_power = 0.0;
-	const int ratio_channels[] = { 0, 2, 4 }; // CH1, CH3, CH5
 	for (int ch : ratio_channels)
 	{
+		if (ch < 0 || ch >= 8)
+			continue;
+
 		theta_power += theta_sample[ch] * theta_sample[ch];
 		beta_power += beta_sample[ch] * beta_sample[ch];
 	}
-	theta_power /= 3.0;
-	beta_power /= 3.0;
+
+	// Az oszto a lista merete, nem fix 3: arc-nal mas csatornak lehetnek.
+	const double channel_count = ratio_channels.empty() ? 1.0 : (double)ratio_channels.size();
+	theta_power /= channel_count;
+	beta_power /= channel_count;
 
 	theta_power_sum -= theta_power_window[power_window_index];
 	beta_power_sum -= beta_power_window[power_window_index];
@@ -1927,6 +2332,7 @@ static double ComputeThetaBetaRatio(
 
 // Elo ag: a szamitott aranyt a korpufferbe irja.
 static void UpdateThetaBetaRatio(
+	const std::vector<int>& ratio_channels,
 	const std::array<float, 8>& theta_sample,
 	const std::array<float, 8>& beta_sample,
 	int output_index,
@@ -1937,7 +2343,7 @@ static void UpdateThetaBetaRatio(
 	double& theta_power_sum,
 	double& beta_power_sum)
 {
-	const double ratio = ComputeThetaBetaRatio(theta_sample, beta_sample,
+	const double ratio = ComputeThetaBetaRatio(ratio_channels, theta_sample, beta_sample,
 		theta_power_window, beta_power_window,
 		power_window_index, power_window_count, theta_power_sum, beta_power_sum);
 
@@ -1969,6 +2375,19 @@ struct AcquisitionState
 	double theta_power_sum = 0.0;
 	double beta_power_sum = 0.0;
 
+	// Eloszures allapota. A dc_offset a munkamenet elso mintaja csatornankent: a
+	// MindRove nyers jele tobb tizezer uV-os DC-vel johet, es enelkul a
+	// felulatereszto beallasi tranziense masodpercekig tartana.
+	std::array<Iir::Butterworth::HighPass<2>, 8> pre_highpass_filters;
+	std::array<std::array<Iir::Butterworth::BandStop<2>, 8>, PRE_MAX_NOTCH> pre_notch_filters;
+	int pre_notch_count = 0;
+	std::array<float, 8> dc_offset{};
+	bool dc_initialized = false;
+
+	// A CAR csak a tenyleges csatornakat atlagolja. Az arc kevesebbet is adhat,
+	// mint 8; a nullaval toltott helyek elrontanak az atlagot.
+	std::array<bool, 8> active_channels{};
+
 	// EMG (armband) allapot. Csak EMG modban allitjuk be; EEG modban erintetlen
 	// marad, hogy az eddigi numerikus viselkedes biztosan ne valtozzon.
 	std::array<Iir::Butterworth::BandPass<4>, 8> emg_band_filters;
@@ -1980,22 +2399,67 @@ struct AcquisitionState
 	int emg_rms_index = 0;
 	int emg_rms_count = 0;
 
+	// A profilt ertek szerint tartjuk, hogy a mintankenti uton ne kelljen zarat
+	// venni a globalis profilhoz.
+	ChannelProfile profile;
+
+	// A refrakter ido mintaban, a mintavetelbol szamolva. Korabban fixen 12 volt
+	// ("kb. 48 ms @ 250 Hz"), ami 500 Hz-en csak 24 ms-ot jelentett.
+	int refractory_samples = 12;
+
 	AcquisitionState(double sampling_rate, int phase_shift_degrees = 0,
-		SignalMode mode = SignalMode::EEG)
+		SignalMode mode = SignalMode::EEG,
+		const ChannelProfile& channel_profile = ChannelProfile())
 		: phase_shift(phase_shift_degrees),
 		posterior_trace(fft_sample_size, 0.0f),
 		theta_trace(fft_sample_size, 0.0f),
-		beta_trace(fft_sample_size, 0.0f)
+		beta_trace(fft_sample_size, 0.0f),
+		profile(channel_profile)
 	{
 		for (int ch = 0; ch < 8; ch++)
 		{
-			alpha_filters[ch].setup(sampling_rate, f_alpha_center, filter_with);
+			// arc modban a mu savja szelesebb, mint a klasszikus alfa-e.
+			alpha_filters[ch].setup(sampling_rate, profile.alpha_center, profile.alpha_width);
 			theta_filters[ch].setup(sampling_rate, f_theta_center, f_theta_width);
 			beta_filters[ch].setup(sampling_rate, f_beta_center, f_beta_width);
 		}
 
+		refractory_samples = std::max(1, (int)std::round(0.048 * sampling_rate));
+
+		active_channels.fill(false);
+		for (int ch = 0; ch < profile.active_count && ch < 8; ++ch)
+			active_channels[ch] = true;
+
+		SetupPreprocess(sampling_rate, mode);
+
 		if (mode == SignalMode::EMG)
 			SetupEmg(sampling_rate);
+	}
+
+	void SetupPreprocess(double sampling_rate, SignalMode mode)
+	{
+		// EMG-ben nincs ertelme 1 Hz-rol indulni: az izomjel savja 20 Hz folott
+		// kezdodik, lentebb csak mozgasi mutermek van.
+		const double cutoff = (mode == SignalMode::EMG) ? f_pre_highpass_emg : f_pre_highpass;
+		for (int ch = 0; ch < 8; ch++)
+			pre_highpass_filters[ch].setup(sampling_rate, cutoff);
+
+		const double nyquist = sampling_rate * 0.5;
+		pre_notch_count = 0;
+		for (int k = 1; k <= PRE_MAX_NOTCH; ++k)
+		{
+			const double frequency = 50.0 * k;
+			if (frequency >= nyquist * 0.95)
+				break;
+
+			for (int ch = 0; ch < 8; ch++)
+				pre_notch_filters[pre_notch_count][ch].setup(sampling_rate, frequency, f_pre_notch_width);
+
+			pre_notch_count++;
+		}
+
+		dc_offset.fill(0.0f);
+		dc_initialized = false;
 	}
 
 	void SetupEmg(double sampling_rate)
@@ -2140,9 +2604,82 @@ static void InitializeAcquisitionBuffers()
 	InitializeSharedData(g_data);
 	InitializeSharedData(g_data_theta);
 	InitializeSharedData(g_data_beta);
+	InitializeSharedData(g_data_pre);
 	InitializeSharedData(g_data_emg_filtered);
 	InitializeSharedData(g_data_emg_rms);
 	InitializeSharedVector(g_theta_beta_ratio);
+}
+
+// ---------------------------------------------------------------------------
+// Eloszures: DC-elolevonas -> 1 Hz felulatereszto -> 50/100 Hz notch -> CAR.
+//
+// Minden forrasra (Unicorn, MindRove, CSV, Test) es a Review-ra is ugyanez fut.
+// A szurok akkor is futnak, ha a kapcsolo ki van kapcsolva: csak az dol el,
+// hogy a kimenetuket vagy a bemenetuket adjuk tovabb. Igy a szuro allapota
+// mindig friss, es a kapcsolgatas nem okoz beallasi tranzienst.
+// ---------------------------------------------------------------------------
+static std::array<float, 8> Preprocess(const std::array<float, 8>& raw, AcquisitionState& state)
+{
+	// A munkamenet elso mintaja a referencia-DC. Enelkul a tobb tizezer uV-os
+	// eltolas miatt az 1 Hz-es felulatereszto masodpercekig allna be.
+	if (!state.dc_initialized)
+	{
+		for (int ch = 0; ch < 8; ++ch)
+			state.dc_offset[ch] = raw[ch];
+
+		state.dc_initialized = true;
+	}
+
+	const bool use_highpass = g_pre_highpass.load(std::memory_order_relaxed);
+	const bool use_notch = g_pre_notch.load(std::memory_order_relaxed);
+	const bool use_car = g_pre_car.load(std::memory_order_relaxed);
+
+	std::array<float, 8> out{};
+
+	for (int ch = 0; ch < 8; ++ch)
+	{
+		const float dc_removed = raw[ch] - state.dc_offset[ch];
+
+		const float highpassed = state.pre_highpass_filters[ch].filter(dc_removed);
+		float value = use_highpass ? highpassed : dc_removed;
+
+		for (int n = 0; n < state.pre_notch_count; ++n)
+		{
+			const float notched = state.pre_notch_filters[n][ch].filter(value);
+			if (use_notch)
+				value = notched;
+		}
+
+		out[ch] = value;
+	}
+
+	// CAR: a kozos modusu (referencia/fulcsipesz eredetu) komponens levonasa.
+	// Csak a tenylegesen hasznalt csatornak atlagolodnak.
+	if (use_car)
+	{
+		double sum = 0.0;
+		int count = 0;
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			if (!state.active_channels[ch])
+				continue;
+
+			sum += out[ch];
+			count++;
+		}
+
+		if (count > 0)
+		{
+			const float average = (float)(sum / count);
+			for (int ch = 0; ch < 8; ++ch)
+			{
+				if (state.active_channels[ch])
+					out[ch] -= average;
+			}
+		}
+	}
+
+	return out;
 }
 
 // A korpuffer-index leptetese. Mindket feldolgozasi mod ezt hasznalja: enelkul
@@ -2195,21 +2732,33 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 			g_data_beta.data[i][iteration] = beta_sample[i];
 	}
 
-	UpdateThetaBetaRatio(theta_sample, beta_sample, iteration, state.theta_power_window, state.beta_power_window,
+	UpdateThetaBetaRatio(state.profile.ratio_channels, theta_sample, beta_sample, iteration, state.theta_power_window, state.beta_power_window,
 		state.power_window_index, state.power_window_count, state.theta_power_sum, state.beta_power_sum);
+
+	// Csak az aktiv csatornakat atlagoljuk: arc-nal a ket nem letezo csatorna
+	// nullaval huzna le az atlagot.
+	const int active = std::max(1, std::min(state.profile.active_count, 8));
 
 	state.theta_trace[iteration] = 0.0f;
 	state.beta_trace[iteration] = 0.0f;
-	for (int i = 0; i < 8; ++i)
+	for (int i = 0; i < active; ++i)
 	{
 		state.theta_trace[iteration] += theta_sample[i];
 		state.beta_trace[iteration] += beta_sample[i];
 	}
-	state.theta_trace[iteration] /= 8.0f;
-	state.beta_trace[iteration] /= 8.0f;
+	state.theta_trace[iteration] /= (float)active;
+	state.beta_trace[iteration] /= (float)active;
 
-	const float posterior_alpha = (filtered_sample[5] + filtered_sample[6] + filtered_sample[7]) / 3.0f;
-	state.posterior_trace[iteration] = posterior_alpha;
+	// Unicornnal az occipitalis CH6-8 atlaga, arc-nal a kozponti mu-csatornake.
+	double alpha_sum = 0.0;
+	for (int ch : state.profile.alpha_channels)
+	{
+		if (ch >= 0 && ch < 8)
+			alpha_sum += filtered_sample[ch];
+	}
+
+	const size_t alpha_count = state.profile.alpha_channels.empty() ? 1 : state.profile.alpha_channels.size();
+	state.posterior_trace[iteration] = (float)(alpha_sum / alpha_count);
 
 	{
 		std::lock_guard<std::mutex> points_lock(g_points.mtx);
@@ -2218,7 +2767,7 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 	}
 
 	if (state.init_flag && !state.peak_detected)
-		state.peak_detected = Find_peak(state.posterior_trace, iteration, state.last_peak_idx);
+		state.peak_detected = Find_peak(state.posterior_trace, iteration, state.last_peak_idx, state.refractory_samples);
 
 	if (state.peak_detected)
 	{
@@ -2257,7 +2806,7 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 			std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
 			g_disp_iteration.integer++;
 
-			state.alpha_f.store(find_alpha_f(state.posterior_trace, FS));
+			state.alpha_f.store(find_alpha_f(state.posterior_trace, FS, state.profile.alpha_search_low, state.profile.alpha_search_high));
 			find_theta_f(state.theta_trace, FS);
 			find_beta_f(state.beta_trace, FS);
 		}
@@ -2272,8 +2821,10 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 			std::thread([&state,
 				posterior_trace = state.posterior_trace,
 				theta_trace = state.theta_trace,
-				beta_trace = state.beta_trace]() {
-				const double result = find_alpha_f(posterior_trace, FS);
+				beta_trace = state.beta_trace,
+				low = state.profile.alpha_search_low,
+				high = state.profile.alpha_search_high]() {
+				const double result = find_alpha_f(posterior_trace, FS, low, high);
 				state.alpha_f.store(result);
 				find_theta_f(theta_trace, FS);
 				find_beta_f(beta_trace, FS);
@@ -2357,10 +2908,19 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 			g_data_raw.data[i][iteration] = sample[i];
 	}
 
+	// Innentol minden elemzes az eloszurt jelen dolgozik.
+	const std::array<float, 8> pre = Preprocess(sample, state);
+
+	{
+		std::lock_guard<std::mutex> pre_lock(g_data_pre.mtx);
+		for (int i = 0; i < 8; ++i)
+			g_data_pre.data[i][iteration] = pre[i];
+	}
+
 	if (g_signal_mode.load() == SignalMode::EMG)
-		ProcessEmgSample(sample, state, iteration);
+		ProcessEmgSample(pre, state, iteration);
 	else
-		ProcessEegSample(sample, state, iteration, async_frequency_update);
+		ProcessEegSample(pre, state, iteration, async_frequency_update);
 
 	{
 		std::lock_guard<std::mutex> int_lock(g_int.mtx);
@@ -2411,11 +2971,35 @@ static bool ParseDeviceHeader(const std::string& line, std::string& out_device)
 	return true;
 }
 
+// A "# channels=N" sort a rogzites irja; ebbol derul ki, hany valodi csatorna
+// van a 8 oszlopban (arc: 6). Hianya eseten 8-at feltetelezunk.
+static bool ParseChannelCountHeader(const std::string& line, int& out_count)
+{
+	static const std::string prefix = "# channels=";
+	if (line.size() <= prefix.size() || line.compare(0, prefix.size(), prefix) != 0)
+		return false;
+
+	try
+	{
+		const int value = std::stoi(line.substr(prefix.size()));
+		if (value < 1 || value > 8)
+			return false;
+
+		out_count = value;
+		return true;
+	}
+	catch (const std::exception&)
+	{
+		return false;
+	}
+}
+
 struct RecordingHeader
 {
 	float sampling_rate = 250.0f;
 	std::string device;                   // ures: ismeretlen (regi felvetel)
 	SignalMode mode = SignalMode::EEG;
+	int channel_count = 8;
 };
 
 // A fajl elejen allo "#" sorokbol olvassa ki a mintavetelt es az eszkozt, majd
@@ -2436,6 +3020,7 @@ static RecordingHeader ReadRecordingHeader(std::istream& stream)
 
 		header.sampling_rate = ParseSamplingRateHeader(line, header.sampling_rate);
 		ParseDeviceHeader(line, header.device);
+		ParseChannelCountHeader(line, header.channel_count);
 		inspected++;
 	}
 
@@ -2446,6 +3031,21 @@ static RecordingHeader ReadRecordingHeader(std::istream& stream)
 		header.mode = SignalMode::EMG;
 
 	return header;
+}
+
+// A felvetelhez tartozo csatornaprofil a fejlecbol. Fejlec nelkul (regi fajl)
+// a Unicorn-profil, hogy a meglevo felvetelek pontosan ugy nyiljanak, mint eddig.
+static ChannelProfile ProfileFromHeader(const RecordingHeader& header)
+{
+	ChannelProfile profile = (header.device == "arc")
+		? MakeArcProfile()
+		: MakeDefaultProfile();
+
+	// A fejlecbeli csatornaszam felulirja a profil alapertelmezeset.
+	if (header.channel_count >= 1 && header.channel_count <= 8)
+		profile.active_count = header.channel_count;
+
+	return profile;
 }
 
 static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::string& error)
@@ -2466,6 +3066,7 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 	rec->sampling_rate = header.sampling_rate;
 	rec->device = header.device;
 	rec->mode = header.mode;
+	rec->profile = ProfileFromHeader(header);
 
 	std::string line;
 	while (std::getline(file, line))
@@ -2493,7 +3094,29 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 	// nyers gorbebol - ugyanugy, ahogy az elo Raw nezet teszi.
 	// Ugyanazok a szurok, mint az elo agon: az AcquisitionState allitja be oket,
 	// igy a szuroparameterek egy helyen maradnak.
-	AcquisitionState state((double)rec->sampling_rate, 0, rec->mode);
+	AcquisitionState state((double)rec->sampling_rate, 0, rec->mode, rec->profile);
+
+	// Ugyanaz az eloszures fut, mint az elo agon, es a betolteskori
+	// kapcsoloallast elmentjuk, hogy a Review fejlecben kiirhassuk.
+	rec->pre_highpass = g_pre_highpass.load();
+	rec->pre_notch = g_pre_notch.load();
+	rec->pre_car = g_pre_car.load();
+
+	for (int ch = 0; ch < 8; ++ch)
+		rec->filtered[ch].resize(n);
+
+	{
+		std::array<float, 8> sample{};
+		for (size_t i = 0; i < n; ++i)
+		{
+			for (int ch = 0; ch < 8; ++ch)
+				sample[ch] = rec->raw[ch][i];
+
+			const std::array<float, 8> pre = Preprocess(sample, state);
+			for (int ch = 0; ch < 8; ++ch)
+				rec->filtered[ch][i] = pre[ch];
+		}
+	}
 
 	// Armband-felvetel: EMG-profil, az alfa/theta/beta elemzesnek izomjelen
 	// nincs ertelme. Ugyanaz a ComputeEmgSample fut, mint az elo agon.
@@ -2512,7 +3135,7 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 		for (size_t i = 0; i < n; ++i)
 		{
 			for (int ch = 0; ch < 8; ++ch)
-				sample[ch] = rec->raw[ch][i];
+				sample[ch] = rec->filtered[ch][i];
 
 			ComputeEmgSample(sample, state, filtered, rms);
 
@@ -2552,24 +3175,25 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 
 		for (int ch = 0; ch < 8; ++ch)
 		{
-			const float raw_value = rec->raw[ch][i];
-			alpha_sample[ch] = state.alpha_filters[ch].filter(raw_value);
-			theta_sample[ch] = state.theta_filters[ch].filter(raw_value);
-			beta_sample[ch] = state.beta_filters[ch].filter(raw_value);
+			// A savszurok az eloszurt jelet kapjak, mint az elo agon.
+			const float pre_value = rec->filtered[ch][i];
+			alpha_sample[ch] = state.alpha_filters[ch].filter(pre_value);
+			theta_sample[ch] = state.theta_filters[ch].filter(pre_value);
+			beta_sample[ch] = state.beta_filters[ch].filter(pre_value);
 
 			rec->alpha[ch][i] = alpha_sample[ch];
 			rec->theta[ch][i] = theta_sample[ch];
 			rec->beta[ch][i] = beta_sample[ch];
 		}
 
-		rec->ratio[i] = ComputeThetaBetaRatio(theta_sample, beta_sample,
+		rec->ratio[i] = ComputeThetaBetaRatio(state.profile.ratio_channels, theta_sample, beta_sample,
 			theta_window, beta_window, window_index, window_count, theta_sum, beta_sum);
 
 		posterior[i] = (alpha_sample[5] + alpha_sample[6] + alpha_sample[7]) / 3.0f;
 	}
 
 	// Itt a felvetel sajat mintavetele szerint 1 masodperc az RMS ablak.
-	ComputeOccipitalRms(rec->alpha, (int)rec->sampling_rate, rec->occipital_rms);
+	ComputeAlphaGroupRms(rec->alpha, state.profile.alpha_channels, (int)rec->sampling_rate, rec->occipital_rms);
 
 	// A megjelenitendo nyers gorbebol levonjuk a csatorna-atlagot; enelkul a
 	// tobb tizezer uV-os DC eltolas mellett a jel nem latszana.
@@ -2578,9 +3202,11 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 	// Alpha csucsok. Az elso ket mintat kihagyjuk: a Find_peak korbeforduló
 	// indexkezelese a korpufferre valo, itt a tomb linearis.
 	int last_peak_idx = -1000;
+	const int review_refractory = std::max(1, (int)std::round(0.048 * (double)rec->sampling_rate));
 	for (size_t i = 2; i < n; ++i)
 	{
-		if (Find_peak(posterior, (unsigned int)i, last_peak_idx))
+		// A refrakter ido a FELVETEL sajat mintavetelebol, nem a globalis FS-bol.
+		if (Find_peak(posterior, (unsigned int)i, last_peak_idx, review_refractory))
 			rec->alpha_peak_times.push_back((double)i / (double)rec->sampling_rate);
 	}
 
@@ -2682,22 +3308,39 @@ static void RunMindRoveAcquisition()
 			<< ", eeg channels: " << eeg_channels.size()
 			<< ", emg channels: " << emg_channels.size() << std::endl;
 
+		// A konkret SDK-indexek kiirasa: ez az egyetlen tampont ahhoz, hogy az
+		// arc kiosztasa ellenorizheto legyen.
+		std::cout << "  eeg channel indices:";
+		for (int index : eeg_channels)
+			std::cout << " " << index;
+		std::cout << std::endl;
+		std::cout << "  emg channel indices:";
+		for (int index : emg_channels)
+			std::cout << " " << index;
+		std::cout << std::endl;
+
 		if (eeg_channels.empty())
 		{
 			SetAcquisitionError("MindRove board returned no data channels.");
 			return;
 		}
 
-		// Az arc kevesebb hasznos csatornat is adhat, mint 8; ez nem hiba. A
-		// hianyzo helyeket nullaval toltjuk, hogy a fix 8-as tomb-meret maradjon.
-		const int usable_channels = std::min((int)eeg_channels.size(), 8);
+		// Az arc 6 valodi csatornat ad; a profil ezt tudja. A hianyzo helyeket
+		// nullaval toltjuk, hogy a fix 8-as tomb-meret maradjon.
+		const int profile_channels = CurrentProfile()->active_count;
+		const int usable_channels = std::min({ (int)eeg_channels.size(), profile_channels, 8 });
 		if (usable_channels < 8)
 		{
-			std::cout << "Only " << usable_channels
-				<< " channels reported; the rest will be zero-filled." << std::endl;
+			std::cout << "Using " << usable_channels
+				<< " channels; the rest will be zero-filled." << std::endl;
 		}
 
-		AcquisitionState state(FS, 0, g_signal_mode.load());
+		AcquisitionState state(FS, 0, g_signal_mode.load(), *CurrentProfile());
+
+		// A nem jelentett csatornak nullaval toltodnek; a CAR atlagabol ki kell
+		// hagyni oket, kulonben lehuzzak az atlagot.
+		for (int ch = usable_channels; ch < 8; ++ch)
+			state.active_channels[ch] = false;
 
 		board.prepare_session();
 		session_prepared = true;
@@ -2775,12 +3418,13 @@ static void RunCsvAcquisition()
 	const RecordingHeader header = ReadRecordingHeader(file);
 	SetSamplingRate(header.sampling_rate);
 	g_signal_mode.store(header.mode);
+	SetCurrentProfile(ProfileFromHeader(header));
 
 	std::cout << "Reading CSV file: " << csv_path << " @ " << header.sampling_rate << " Hz, device: "
 		<< (header.device.empty() ? "unknown" : header.device)
 		<< (header.mode == SignalMode::EMG ? " (EMG mode)" : "") << std::endl;
 
-	AcquisitionState state(FS, 0, g_signal_mode.load());
+	AcquisitionState state(FS, 0, g_signal_mode.load(), *CurrentProfile());
 	SamplePacer pacer(FS);
 	std::string line;
 	size_t csv_rows_read = 0;
@@ -2824,7 +3468,7 @@ static void RunTestAcquisition()
 	// Szintetikus jel: 250 Hz, 40 sec-es szemnyitas/szemcsukas ciklussal.
 	SetSamplingRate(250.0f);
 
-	AcquisitionState state(FS, 0, g_signal_mode.load());
+	AcquisitionState state(FS, 0, g_signal_mode.load(), *CurrentProfile());
 	SamplePacer pacer(FS);
 	float t = 0.0f;
 
@@ -2947,7 +3591,7 @@ static void RunUnicornAcquisition()
 			std::cout << std::endl << "Data acquisition started." << std::endl;
 
 			// Szurok, korpufferek es a peak/FFT allapot egy helyen
-			AcquisitionState state((double)samplingRate, phase_shift);
+			AcquisitionState state((double)samplingRate, phase_shift, SignalMode::EEG, *CurrentProfile());
 
 			// Acquisition loop.
 			//-------------------------------------------------------------------------------------
@@ -3022,10 +3666,12 @@ void Data_aquisition()
 
 	const Source source = CurrentSource();
 
-	// A modot az adataramlas elott kell beallitani, ugyanugy, mint a
-	// mintaveteli ratat. A CSV ag ezt felulirhatja a fajl "# device=" fejlece
-	// alapjan, mielott az elso mintat feldolgozna.
-	g_signal_mode.store(SignalModeFor(source, CurrentMindRoveDevice()));
+	// A modot es a csatornaprofilt az adataramlas elott kell beallitani,
+	// ugyanugy, mint a mintaveteli ratat. A CSV ag ezeket felulirhatja a fajl
+	// fejlece alapjan, mielott az elso mintat feldolgozna.
+	const MindRoveDevice device = CurrentMindRoveDevice();
+	g_signal_mode.store(SignalModeFor(source, device));
+	SetCurrentProfile(MakeChannelProfile(source, device));
 
 	switch (source)
 	{
