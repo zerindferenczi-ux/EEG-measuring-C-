@@ -28,6 +28,7 @@
 #include <string>
 #include <unordered_map>
 #include <algorithm>
+#include <limits>
 #include <cctype>
 
 #include "kiss_fft.h"
@@ -36,7 +37,10 @@
 #define DATA_FILE				"data.bin"		// The name of the file which is storing acquired data.
 #define ACQUISITION_DURATION_S	10.0f			// The acquisition duration in seconds.
 #define FRAME_LENGTH			1				// The number of samples acquired per get data call.
-#define TESTSIGNAL_ENABLED		TRUE			// Flag to enable or disable testsignal.
+// A Unicorn belso tesztjele. TRUE eseten az eszkoz nem az elektrodakat meri,
+// hanem egy szabalyos, minden csatornan azonos negyszogjelet kuld (~3000 uV) -
+// ez az SDK-pelda alapertelmezese volt. Valodi mereshez FALSE kell.
+#define TESTSIGNAL_ENABLED		FALSE			// TRUE = tesztjel, FALSE = valodi meres
 #define _USE_MATH_DEFINE
 #define ALPHA_AVG_BUFFER 512
 
@@ -68,6 +72,16 @@ const double f_beta_width = 17.0;
 const int chanel_count = 8;
 const double PI = 3.14159265358979323846;
 
+// EMG (armband) feldolgozas parameterei. Az Iir lib kozep/szelesseg parosban
+// dolgozik, ezert a 20-240 Hz-es savbol center = 130, width = 220 lesz. A felso
+// elt futasidoben a Nyquist ala huzzuk, mert alacsonyabb mintavetelnel (pl. egy
+// 250 Hz-es felvetel visszajatszasakor) a 240 Hz mar ervenytelen lenne.
+const double f_emg_low = 20.0;
+const double f_emg_high = 240.0;
+const double f_emg_notch_width = 4.0;     // halozati notch savszelessege
+const float EMG_RMS_SEC = 0.1f;           // ~100 ms-os RMS ablak
+const int EMG_MAX_NOTCH = 4;              // 50, 100, 150, 200 Hz
+
 // A munkamenet elejen a szurok beallasi tranziense es a nyers jel indulasi
 // ugrasa nagysagrendekkel nagyobb, mint a jel. Ennyi masodpercet hagyunk ki a
 // fuggoleges skalazasbol (elo nezet), illetve a nyito nezetbol (review).
@@ -85,6 +99,29 @@ void HandleError(int errorCode);
 void PrintErrorMessage(int errorCode);
 
 enum class Source { UNICORN, MINDROVE, CSV, TEST };
+
+// A ket MindRove eszkoz ugyanazzal a board ID-val jelentkezik be: a
+// MINDROVE_WIFI_BOARD = 0 a gyarto doksijaban is "MindRove Wifi/ARB-ARC" neven
+// szerepel. Az SDK-bol tehat nem lehet megkulonboztetni oket, ezert a
+// felhasznalo valasztja ki az Initialization ablakban.
+enum class MindRoveDevice { ARC, ARMBAND };
+
+// A feldolgozas profilja. Az arc es minden tobbi forras alfa/theta/beta
+// elemzest kap, az armband EMG-t (savszures + halozati notch + RMS burkolo).
+enum class SignalMode { EEG, EMG };
+
+static SignalMode SignalModeFor(Source source, MindRoveDevice mindrove_device)
+{
+	if (source == Source::MINDROVE && mindrove_device == MindRoveDevice::ARMBAND)
+		return SignalMode::EMG;
+
+	return SignalMode::EEG;
+}
+
+static const char* MindRoveDeviceName(MindRoveDevice device)
+{
+	return (device == MindRoveDevice::ARMBAND) ? "armband" : "arc";
+}
 
 // Csak kezdoertekek: a forrast es a CSV utvonalat futasidoben az Initialization
 // ablakban lehet valasztani (lasd AcquisitionSettings).
@@ -115,6 +152,8 @@ SharedData g_data_raw;
 SharedData g_data;
 SharedData g_data_theta;
 SharedData g_data_beta;
+SharedData g_data_emg_filtered;   // armband: savszurt + notch-olt jel
+SharedData g_data_emg_rms;        // armband: RMS burkolo
 SharedInt g_int;
 SharedInt g_disp_iteration;
 SharedVector g_points;
@@ -149,10 +188,16 @@ struct AcquisitionSettings
 	Source source = DEFAULT_SOURCE;
 	std::string csv_path = DEFAULT_CSV_FILE_PATH;
 	std::string unicorn_serial;          // az Initialization ablakban valasztott eszkoz
+	MindRoveDevice mindrove_device = MindRoveDevice::ARC;
 	std::string last_error;
 };
 
 AcquisitionSettings g_settings;
+
+// A munkamenet feldolgozasi modja. Az akvizicios ag allitja be az adataramlas
+// ELOTT, ugyanugy, mint a SetSamplingRate-et; a GUI szal csak olvassa, ebbol
+// dolni el, hogy EEG- vagy EMG-fuleket mutat.
+std::atomic<SignalMode> g_signal_mode{ SignalMode::EEG };
 
 void Data_aquisition();   // az akvizicios szal belepesi pontja
 
@@ -168,12 +213,14 @@ static void StopAcquisition()
 		g_acq_thread.join();
 }
 
-static void StartAcquisition(Source source, const std::string& csv_path, const std::string& unicorn_serial)
+static void StartAcquisition(Source source, const std::string& csv_path, const std::string& unicorn_serial,
+	MindRoveDevice mindrove_device)
 {
 	StopAcquisition();   // egy korabbi (esetleg mar befejezodott) munkamenet lezarasa
 
 	{
 		std::lock_guard<std::mutex> lock(g_settings.mtx);
+		g_settings.mindrove_device = mindrove_device;
 		g_settings.source = source;
 		g_settings.csv_path = csv_path;
 		g_settings.unicorn_serial = unicorn_serial;
@@ -201,6 +248,26 @@ static std::string CurrentUnicornSerial()
 {
 	std::lock_guard<std::mutex> lock(g_settings.mtx);
 	return g_settings.unicorn_serial;
+}
+
+static MindRoveDevice CurrentMindRoveDevice()
+{
+	std::lock_guard<std::mutex> lock(g_settings.mtx);
+	return g_settings.mindrove_device;
+}
+
+// A felvetel fejlecebe kerulo eszkoznev. Ebbol tudja a visszajatszas, hogy
+// EEG- vagy EMG-modban kell megnyitni a fajlt.
+static const char* CurrentDeviceTag()
+{
+	switch (CurrentSource())
+	{
+	case Source::MINDROVE: return MindRoveDeviceName(CurrentMindRoveDevice());
+	case Source::UNICORN:  return "unicorn";
+	case Source::TEST:     return "test";
+	case Source::CSV:
+	default:               return "csv";
+	}
 }
 
 // Parositott Unicorn eszkozok listaja. A GUI szalrol hivjuk, a Scan gombra;
@@ -283,6 +350,13 @@ struct Recording
 	std::vector<double> ratio;
 	std::vector<double> alpha_peak_times;   // masodpercben
 	size_t skipped_rows = 0;
+
+	// EMG (armband) felvetel. A mod a fajl "# device=" fejlecebol derul ki; EEG
+	// felvetelnel ezek a tombok uresek maradnak es az EEG fulek jelennek meg.
+	SignalMode mode = SignalMode::EEG;
+	std::string device;
+	std::array<std::vector<float>, 8> emg_filtered;
+	std::array<std::vector<float>, 8> emg_rms;
 
 	size_t SampleCount() const { return raw[0].size(); }
 	double DurationSec() const { return sampling_rate > 0.0f ? (double)raw[0].size() / (double)sampling_rate : 0.0; }
@@ -429,11 +503,14 @@ static void RecordSample(const std::array<float, 8>& sample)
 	// kihagyja a TryParseCsvRow visszajatszaskor, mert nem parse-olhato szam.
 	if (!g_recorder.header_written)
 	{
+		const char* device = CurrentDeviceTag();
+
 		g_recorder.sampling_rate = FS;
 		g_recorder.file << "# fs=" << FS << "\n";
+		g_recorder.file << "# device=" << device << "\n";
 		g_recorder.file << "EEG 1, EEG 2, EEG 3, EEG 4, EEG 5, EEG 6, EEG 7, EEG 8\n";
 		g_recorder.header_written = true;
-		std::cout << "Recording rate: " << FS << " Hz" << std::endl;
+		std::cout << "Recording rate: " << FS << " Hz, device: " << device << std::endl;
 	}
 
 	char line[512];
@@ -522,15 +599,29 @@ static bool ComputeSettledRange(const std::vector<T>& data, int write_index, dou
 	if (end - begin < 2)
 		return false;
 
-	T lo = data[begin];
-	T hi = data[begin];
-	for (int i = begin + 1; i < end; ++i)
+	// A varrat-kihagyas NaN-okat tesz a tombbe; azokat at kell lepni, kulonben
+	// a min/max NaN-na valna es a tengely hasznalhatatlan lenne.
+	bool any = false;
+	T lo = 0;
+	T hi = 0;
+	for (int i = begin; i < end; ++i)
 	{
+		if (!std::isfinite((double)data[i]))
+			continue;
+
+		if (!any)
+		{
+			lo = data[i];
+			hi = data[i];
+			any = true;
+			continue;
+		}
+
 		lo = std::min(lo, data[i]);
 		hi = std::max(hi, data[i]);
 	}
 
-	if (!(hi > lo))
+	if (!any || !(hi > lo))
 		return false;
 
 	const double margin = (double)(hi - lo) * 0.1;
@@ -610,6 +701,85 @@ static void RemoveChannelMean(std::array<std::vector<float>, 8>& data)
 		const float mean = static_cast<float>(sum / data[ch].size());
 		for (float& sample : data[ch])
 			sample -= mean;
+	}
+}
+
+// Lassu alapvonal levonasa csuszoablakos (kozepre igazitott) atlaggal.
+//
+// A RemoveChannelMean csak egy konstanst von le, igy a masodperces nagysagrendu
+// elektroda-drift bentmarad. Szaraz EMG-elektrodanal ez tobb ezer uV is lehet,
+// es a fuggoleges auto-skalazas rea all: a tenyleges jel lapos savva zsugorodik.
+// Ez gyakorlatilag egy enyhe felulatereszto; az ablakhossz szabja meg, hol van a
+// vagasi frekvencia (~0.44/ablakhossz).
+static void RemoveSlowBaseline(std::array<std::vector<float>, 8>& data, int window)
+{
+	if (window < 3)
+		return;
+
+	const int half = window / 2;
+
+	for (int ch = 0; ch < 8; ++ch)
+	{
+		std::vector<float>& channel = data[ch];
+		const int n = (int)channel.size();
+		if (n < window)
+			continue;
+
+		std::vector<float> baseline(n, 0.0f);
+
+		// Gorgo osszeg, hogy az egesz O(N) legyen es ne O(N * ablak).
+		double sum = 0.0;
+		int count = 0;
+		for (int i = 0; i <= std::min(half, n - 1); ++i)
+		{
+			sum += channel[i];
+			count++;
+		}
+
+		for (int i = 0; i < n; ++i)
+		{
+			baseline[i] = (count > 0) ? (float)(sum / count) : 0.0f;
+
+			const int add = i + half + 1;
+			const int remove = i - half;
+			if (add < n)
+			{
+				sum += channel[add];
+				count++;
+			}
+			if (remove >= 0)
+			{
+				sum -= channel[remove];
+				count--;
+			}
+		}
+
+		for (int i = 0; i < n; ++i)
+			channel[i] -= baseline[i];
+	}
+}
+
+// A write-kurzor korul kihagyunk egy szakaszt a rajzolasbol.
+//
+// Ket oka van. Egyreszt a korpufferben a kurzortol jobbra meg az elozo
+// korbefordulas adata all, ami egy teljes ablaknyival (5-10 s) regebbi: a ket
+// szakasz osszeer, es a varratnal latszolagos ugras jelenik meg. Masreszt a
+// RemoveSlowBaseline ablaka atlog a varraton, es ket tavoli idopontot atlagol
+// ossze - az igy kapott hibas alapvonal nagy tuskekent jelenne meg. Ezert a
+// kitakaras a varrat KORUL szimmetrikus, es legalabb akkora, mint az alapvonal
+// ablakanak a fele. A NaN-okat az ImPlot a SkipNaN hatasara kihagyja.
+static void BlankWriteSeam(std::array<std::vector<float>, 8>& data, int write_index, int half_width)
+{
+	const int half = std::max(2, half_width);
+
+	for (int ch = 0; ch < 8; ++ch)
+	{
+		const int n = (int)data[ch].size();
+		if (n <= 2 * half + 1)
+			continue;
+
+		for (int k = -half; k <= half; ++k)
+			data[ch][((write_index + k) % n + n) % n] = std::numeric_limits<float>::quiet_NaN();
 	}
 }
 
@@ -720,8 +890,30 @@ static void DrawChannelGrid(const char* grid_id, SharedData& source, const char*
 		iteration = g_disp_iteration.integer;
 	}
 
+	// A varrat korul ennyit takarunk ki. Alapvonal-levonas eseten legalabb az
+	// ablak felet, kulonben a szuro varratnal keletkezo hibaja latszana.
+	int seam_half = std::max(4, fft_sample_size / 100);
+
 	if (remove_mean)
-		RemoveChannelMean(local_data);
+	{
+		// EMG-nel a konstans atlag keves: a szaraz elektroda driftje tobb ezer uV
+		// is lehet, es elnyomja a jelet. Ott lassu alapvonalat vonunk le (~0.2 s,
+		// azaz kb. 2 Hz-es felulatereszto), ami a 20-240 Hz-es EMG-savbol semmit
+		// nem visz el. EEG-ben marad a konstans atlag, hogy a delta/theta savot
+		// ne csorbitsuk es az eddigi kep valtozatlan legyen.
+		if (g_signal_mode.load() == SignalMode::EMG)
+		{
+			const int baseline_window = std::max(3, (int)(0.2f * FS));
+			RemoveSlowBaseline(local_data, baseline_window);
+			seam_half = std::max(seam_half, baseline_window / 2 + 4);
+		}
+		else
+		{
+			RemoveChannelMean(local_data);
+		}
+	}
+
+	BlankWriteSeam(local_data, local_index, seam_half);
 
 	std::vector<int> peak_indices;
 	std::vector<float> peak_times;
@@ -753,6 +945,9 @@ static void DrawChannelGrid(const char* grid_id, SharedData& source, const char*
 				SetupSignalAxes("sec", y_label, local_data[ch], iteration, local_index);
 				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 				ImPlot::PlotLine(plot_title.c_str(), local_data[ch].data(), (int)local_data[ch].size(),
+					// SkipNaN NELKUL: az ImPlot alapbol hianyzo adatkent, azaz
+					// szakadaskent rajzolja a NaN-t - pont ezt akarjuk a varratnal.
+					// A SkipNaN epp az ellenkezoje: atugrana rajtuk es osszekotne.
 					DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
 
 				PlotWriteCursor(local_index, iteration);
@@ -807,6 +1002,15 @@ static void DrawOccipitalAlpha()
 	static std::vector<float> occ_alpha_rms;
 	ComputeOccipitalRms(local_data, (int)FS, occ_alpha_rms);
 
+	// TODO(arc): csatornakiosztas ellenorzese. A CH6-8 = occipitalis felteves a
+	// Unicornra igaz; az arc csatornasorrendjerol sem az SDK, sem a gyarto
+	// publikus doksija nem ad informaciot (kozos board ID az armbanddel).
+	if (CurrentSource() == Source::MINDROVE && CurrentMindRoveDevice() == MindRoveDevice::ARC)
+	{
+		ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+			"arc: nincs occipitalis elektroda, a CH6-8 nem occipitalis");
+	}
+
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
 	if (ImPlot::BeginPlot("Occipital Alpha RMS (CH6-CH7-CH8)", ImVec2(-1, -1), PLOT_FLAGS))
 	{
@@ -815,6 +1019,44 @@ static void DrawOccipitalAlpha()
 		ImPlot::PlotLine("Occ Alpha RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
 		PlotWriteCursor(local_index, iteration);
+		ImPlot::EndPlot();
+	}
+}
+
+// Armband: csatornankenti pillanatnyi RMS oszlopdiagramon. Okolszoritasnal az
+// erintett csatornak lathatoan kilengenek, lazitasra visszaesnek.
+static void DrawEmgActivation()
+{
+	std::array<float, 8> level{};
+	int local_index = 0;
+
+	{
+		std::lock_guard<std::mutex> int_lock(g_int.mtx);
+		local_index = g_int.integer;
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_data_emg_rms.mtx);
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			const std::vector<float>& channel = g_data_emg_rms.data[ch];
+			if (!channel.empty())
+			{
+				// A write-kurzor elotti minta a legfrissebb lezart ertek.
+				const int index = (local_index > 0) ? (local_index - 1) : ((int)channel.size() - 1);
+				level[ch] = channel[index];
+			}
+		}
+	}
+
+	static const char* const kChannelLabels[] = { "Ch1", "Ch2", "Ch3", "Ch4", "Ch5", "Ch6", "Ch7", "Ch8" };
+	static const double kPositions[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+	if (ImPlot::BeginPlot("EMG activation (RMS per channel)", ImVec2(-1, -1), PLOT_FLAGS))
+	{
+		ImPlot::SetupAxes("channel", "microV RMS", ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
+		ImPlot::SetupAxisTicks(ImAxis_X1, kPositions, 8, kChannelLabels);
+		ImPlot::SetupAxisLimits(ImAxis_X1, -0.5, 7.5, ImPlotCond_Always);
+		ImPlot::PlotBars("RMS", level.data(), 8, 0.6, 0.0, ImPlotItemFlags_NoLegend);
 		ImPlot::EndPlot();
 	}
 }
@@ -1064,12 +1306,27 @@ private:
 				ImGui::TextDisabled("Scan: a parositott eszkozok listazasa");
 			}
 		}
+		else if (selected_source == Source::MINDROVE)
+		{
+			// A ket MindRove eszkoz azonos board ID-val jelentkezik be, ezert a
+			// tipust nem tudjuk kitalalni - itt kell megadni.
+			static const char* const kDeviceNames[] = { "arc (EEG headset)", "armband (EMG)" };
+
+			int device_index = (int)selected_mindrove_device;
+			ImGui::SetNextItemWidth(220.0f);
+			if (ImGui::Combo("Device type", &device_index, kDeviceNames, IM_ARRAYSIZE(kDeviceNames)))
+				selected_mindrove_device = (MindRoveDevice)device_index;
+
+			ImGui::TextDisabled((selected_mindrove_device == MindRoveDevice::ARMBAND)
+				? "EMG: savszures, halozati notch, RMS burkolo"
+				: "EEG: alfa/theta/beta elemzes");
+		}
 
 		ImGui::Separator();
 
 		if (ImGui::Button("Begin", ImVec2(100.0f, 50.0f)))
 		{
-			StartAcquisition(selected_source, csv_path, SelectedUnicornSerial());
+			StartAcquisition(selected_source, csv_path, SelectedUnicornSerial(), selected_mindrove_device);
 			evaluate = true;
 			review_mode = false;
 			show_main_window = false;
@@ -1138,10 +1395,20 @@ private:
 			return;
 		}
 
-		ImGui::TextDisabled("%s   %.1f s   fs: %.0f Hz   %llu samples   %llu alpha peaks",
-			RecordingFileName(rec->path).c_str(), rec->DurationSec(), rec->sampling_rate,
-			(unsigned long long)rec->SampleCount(),
-			(unsigned long long)rec->alpha_peak_times.size());
+		if (rec->mode == SignalMode::EMG)
+		{
+			ImGui::TextDisabled("%s   %.1f s   fs: %.0f Hz   %llu samples   device: %s (EMG)",
+				RecordingFileName(rec->path).c_str(), rec->DurationSec(), rec->sampling_rate,
+				(unsigned long long)rec->SampleCount(),
+				rec->device.empty() ? "?" : rec->device.c_str());
+		}
+		else
+		{
+			ImGui::TextDisabled("%s   %.1f s   fs: %.0f Hz   %llu samples   %llu alpha peaks",
+				RecordingFileName(rec->path).c_str(), rec->DurationSec(), rec->sampling_rate,
+				(unsigned long long)rec->SampleCount(),
+				(unsigned long long)rec->alpha_peak_times.size());
+		}
 
 		ImGui::SameLine();
 		const bool fit_pressed = ImGui::Button("Fit", ImVec2(70.0f, 0.0f));
@@ -1168,32 +1435,49 @@ private:
 				DrawReviewChannelGrid("##rv_raw", *rec, rec->raw, "microV (DC removed)", false, &review_x_min, &review_x_max);
 				ImGui::EndTabItem();
 			}
-			if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+
+			if (rec->mode == SignalMode::EMG)
 			{
-				DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, &review_x_min, &review_x_max);
-				ImGui::EndTabItem();
+				if (ImGui::BeginTabItem("EMG filtered"))
+				{
+					DrawReviewChannelGrid("##rv_emg_filt", *rec, rec->emg_filtered, "microV", false, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("EMG RMS envelope"))
+				{
+					DrawReviewChannelGrid("##rv_emg_rms", *rec, rec->emg_rms, "microV RMS", false, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
 			}
-			if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+			else
 			{
-				DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, &review_x_min, &review_x_max);
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Beta 13-30 Hz"))
-			{
-				DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, &review_x_min, &review_x_max);
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Occipital Alpha"))
-			{
-				DrawReviewSinglePlot("Occipital Alpha RMS (CH6-CH7-CH8)", "uV",
-					rec->occipital_rms, (double)rec->sampling_rate, &review_x_min, &review_x_max);
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Theta/Beta Ratio"))
-			{
-				DrawReviewSinglePlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", "theta/beta",
-					rec->ratio, (double)rec->sampling_rate, &review_x_min, &review_x_max);
-				ImGui::EndTabItem();
+				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				{
+					DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+				{
+					DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Beta 13-30 Hz"))
+				{
+					DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Occipital Alpha"))
+				{
+					DrawReviewSinglePlot("Occipital Alpha RMS (CH6-CH7-CH8)", "uV",
+						rec->occipital_rms, (double)rec->sampling_rate, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Theta/Beta Ratio"))
+				{
+					DrawReviewSinglePlot("Theta/Beta Power Ratio (CH1, CH3, CH5)", "theta/beta",
+						rec->ratio, (double)rec->sampling_rate, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
 			}
 
 			ImGui::EndTabBar();
@@ -1288,7 +1572,7 @@ private:
 		{
 			const char* restart_tip = can_pause ? "Replay from the beginning" : "Start session again";
 			if (MediaButton("##play", MediaIcon::Play, true, restart_tip))
-				StartAcquisition(CurrentSource(), CurrentCsvPath(), CurrentUnicornSerial());
+				StartAcquisition(CurrentSource(), CurrentCsvPath(), CurrentUnicornSerial(), CurrentMindRoveDevice());
 		}
 		else if (paused)
 		{
@@ -1322,6 +1606,8 @@ private:
 
 		ImGui::Separator();
 
+		const bool emg_mode = (g_signal_mode.load() == SignalMode::EMG);
+
 		if (ImGui::BeginTabBar("##views"))
 		{
 			if (ImGui::BeginTabItem("Raw"))
@@ -1329,30 +1615,52 @@ private:
 				DrawChannelGrid("##raw_grid", g_data_raw, "microV (DC removed)", true, false);
 				ImGui::EndTabItem();
 			}
-			if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+
+			if (emg_mode)
 			{
-				DrawChannelGrid("##alpha_grid", g_data, "microV", false, true);
-				ImGui::EndTabItem();
+				if (ImGui::BeginTabItem("EMG filtered"))
+				{
+					DrawChannelGrid("##emg_filt_grid", g_data_emg_filtered, "microV", false, false);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("EMG RMS envelope"))
+				{
+					DrawChannelGrid("##emg_rms_grid", g_data_emg_rms, "microV RMS", false, false);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Activation"))
+				{
+					DrawEmgActivation();
+					ImGui::EndTabItem();
+				}
 			}
-			if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+			else
 			{
-				DrawChannelGrid("##theta_grid", g_data_theta, "microV", false, false);
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Beta 13-30 Hz"))
-			{
-				DrawChannelGrid("##beta_grid", g_data_beta, "microV", false, false);
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Occipital Alpha"))
-			{
-				DrawOccipitalAlpha();
-				ImGui::EndTabItem();
-			}
-			if (ImGui::BeginTabItem("Theta/Beta Ratio"))
-			{
-				DrawThetaBetaRatio();
-				ImGui::EndTabItem();
+				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				{
+					DrawChannelGrid("##alpha_grid", g_data, "microV", false, true);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Theta 4-7 Hz"))
+				{
+					DrawChannelGrid("##theta_grid", g_data_theta, "microV", false, false);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Beta 13-30 Hz"))
+				{
+					DrawChannelGrid("##beta_grid", g_data_beta, "microV", false, false);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Occipital Alpha"))
+				{
+					DrawOccipitalAlpha();
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Theta/Beta Ratio"))
+				{
+					DrawThetaBetaRatio();
+					ImGui::EndTabItem();
+				}
 			}
 
 			ImGui::EndTabBar();
@@ -1375,6 +1683,9 @@ private:
 	// Az Initialization ablak valasztasa; a Begin gomb adja at a munkamenetnek.
 	Source selected_source = DEFAULT_SOURCE;
 	char csv_path[512] = {};
+
+	// MindRove eszkoztipus; a Begin gomb adja at a munkamenetnek.
+	MindRoveDevice selected_mindrove_device = MindRoveDevice::ARC;
 
 	// Unicorn eszkozvalasztas (Scan gomb toltl fel).
 	std::vector<std::string> unicorn_devices;
@@ -1658,7 +1969,19 @@ struct AcquisitionState
 	double theta_power_sum = 0.0;
 	double beta_power_sum = 0.0;
 
-	AcquisitionState(double sampling_rate, int phase_shift_degrees = 0)
+	// EMG (armband) allapot. Csak EMG modban allitjuk be; EEG modban erintetlen
+	// marad, hogy az eddigi numerikus viselkedes biztosan ne valtozzon.
+	std::array<Iir::Butterworth::BandPass<4>, 8> emg_band_filters;
+	std::array<std::array<Iir::Butterworth::BandStop<2>, 8>, EMG_MAX_NOTCH> emg_notch_filters;
+	int emg_notch_count = 0;
+	std::array<std::vector<float>, 8> emg_rms_history;   // a csuszoablak korpuffere
+	std::array<double, 8> emg_rms_sumsq{};               // futo negyzetosszeg
+	int emg_rms_window = 1;
+	int emg_rms_index = 0;
+	int emg_rms_count = 0;
+
+	AcquisitionState(double sampling_rate, int phase_shift_degrees = 0,
+		SignalMode mode = SignalMode::EEG)
 		: phase_shift(phase_shift_degrees),
 		posterior_trace(fft_sample_size, 0.0f),
 		theta_trace(fft_sample_size, 0.0f),
@@ -1670,6 +1993,50 @@ struct AcquisitionState
 			theta_filters[ch].setup(sampling_rate, f_theta_center, f_theta_width);
 			beta_filters[ch].setup(sampling_rate, f_beta_center, f_beta_width);
 		}
+
+		if (mode == SignalMode::EMG)
+			SetupEmg(sampling_rate);
+	}
+
+	void SetupEmg(double sampling_rate)
+	{
+		const double nyquist = sampling_rate * 0.5;
+
+		// A savot a Nyquist ala huzzuk, kulonben az Iir ervenytelen egyutthatokat
+		// szamolna. MindRove-nal (500 Hz) ez a teljes 20-240 Hz-et meghagyja.
+		const double high = std::min(f_emg_high, nyquist * 0.9);
+		const double low = std::min(f_emg_low, high * 0.5);
+		const double center = (low + high) * 0.5;
+		const double width = high - low;
+
+		for (int ch = 0; ch < 8; ch++)
+			emg_band_filters[ch].setup(sampling_rate, center, width);
+
+		// Halozati zaj es felharmonikusai, ameddig a Nyquist engedi.
+		emg_notch_count = 0;
+		for (int k = 1; k <= EMG_MAX_NOTCH; ++k)
+		{
+			const double frequency = 50.0 * k;
+			if (frequency >= nyquist * 0.95)
+				break;
+
+			for (int ch = 0; ch < 8; ch++)
+				emg_notch_filters[emg_notch_count][ch].setup(sampling_rate, frequency, f_emg_notch_width);
+
+			emg_notch_count++;
+		}
+
+		emg_rms_window = std::max(1, (int)(EMG_RMS_SEC * (float)sampling_rate));
+		for (int ch = 0; ch < 8; ch++)
+			emg_rms_history[ch].assign(emg_rms_window, 0.0f);
+
+		emg_rms_sumsq.fill(0.0);
+		emg_rms_index = 0;
+		emg_rms_count = 0;
+
+		std::cout << "EMG mode: band " << low << "-" << high << " Hz, "
+			<< emg_notch_count << " notch, RMS window " << emg_rms_window
+			<< " samples" << std::endl;
 	}
 };
 
@@ -1773,21 +2140,35 @@ static void InitializeAcquisitionBuffers()
 	InitializeSharedData(g_data);
 	InitializeSharedData(g_data_theta);
 	InitializeSharedData(g_data_beta);
+	InitializeSharedData(g_data_emg_filtered);
+	InitializeSharedData(g_data_emg_rms);
 	InitializeSharedVector(g_theta_beta_ratio);
 }
 
-static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& state, bool async_frequency_update)
+// A korpuffer-index leptetese. Mindket feldolgozasi mod ezt hasznalja: enelkul
+// nem mozdul a write-kurzor es nem valt ablakot a megjelenites. Igazzal ter
+// vissza, ha epp korbefordultunk - az EEG ag ilyenkor inditja az FFT-t, az EMG
+// ag csak az ablakszamlalot lepteti.
+static bool AdvanceRingIndex(AcquisitionState& state)
 {
-	RecordSample(sample);   // nyers minta rogzitese, meg a feldolgozas elott
-
-	const int iteration = state.iteration;
-
+	if (state.iteration == fft_sample_size - 1)
 	{
-		std::lock_guard<std::mutex> raw_lock(g_data_raw.mtx);
-		for (int i = 0; i < 8; ++i)
-			g_data_raw.data[i][iteration] = sample[i];
+		if (!state.init_flag)
+			state.init_flag = true;
+
+		state.iteration = 0;
+		return true;
 	}
 
+	state.iteration++;
+	return false;
+}
+
+// EEG profil: alfa/theta/beta szures, occipitalis atlag, csucsdetektalas es
+// ablakonkenti FFT. A logika valtozatlan, csak kulon fuggvenybe emelve.
+static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionState& state,
+	int iteration, bool async_frequency_update)
+{
 	std::array<float, 8> filtered_sample{};
 	std::array<float, 8> theta_sample{};
 	std::array<float, 8> beta_sample{};
@@ -1869,13 +2250,8 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 		}
 	}
 
-	if (iteration == fft_sample_size - 1)
+	if (AdvanceRingIndex(state))
 	{
-		if (!state.init_flag)
-			state.init_flag = true;
-
-		state.iteration = 0;
-
 		if (!async_frequency_update)
 		{
 			std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
@@ -1905,10 +2281,86 @@ static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& 
 				}).detach();
 		}
 	}
-	else
+}
+
+// EMG profil (armband): savszures 20-240 Hz, halozati notch-ok, majd
+// csatornankenti RMS burkolo ~100 ms-os csuszoablakkal. Az RMS mintankent O(1):
+// futo negyzetosszeget vezetunk, es a kieso mintat vonjuk ki.
+// Egy EMG minta szurese es RMS-e. Nem ir sem a korpufferbe, sem a review
+// tomboibe, igy az elo ag es a felvetel-betoltes ugyanazt a szamitast hasznalja.
+static void ComputeEmgSample(const std::array<float, 8>& sample, AcquisitionState& state,
+	std::array<float, 8>& out_filtered, std::array<float, 8>& out_rms)
+{
+	for (int ch = 0; ch < 8; ++ch)
 	{
-		state.iteration++;
+		float value = state.emg_band_filters[ch].filter(sample[ch]);
+		for (int n = 0; n < state.emg_notch_count; ++n)
+			value = state.emg_notch_filters[n][ch].filter(value);
+
+		out_filtered[ch] = value;
+
+		// Csuszoablakos RMS: a legregebbi negyzet kivonasa, az ujnak hozzaadasa.
+		const float oldest = state.emg_rms_history[ch][state.emg_rms_index];
+		state.emg_rms_sumsq[ch] -= (double)oldest * (double)oldest;
+		state.emg_rms_history[ch][state.emg_rms_index] = value;
+		state.emg_rms_sumsq[ch] += (double)value * (double)value;
+
+		if (state.emg_rms_sumsq[ch] < 0.0)
+			state.emg_rms_sumsq[ch] = 0.0;   // lebegopontos maradek levagasa
+
+		const int count = (state.emg_rms_count < state.emg_rms_window)
+			? state.emg_rms_count + 1
+			: state.emg_rms_window;
+
+		out_rms[ch] = (float)std::sqrt(state.emg_rms_sumsq[ch] / (double)count);
 	}
+
+	state.emg_rms_index = (state.emg_rms_index + 1) % state.emg_rms_window;
+	if (state.emg_rms_count < state.emg_rms_window)
+		state.emg_rms_count++;
+}
+
+static void ProcessEmgSample(const std::array<float, 8>& sample, AcquisitionState& state, int iteration)
+{
+	std::array<float, 8> filtered{};
+	std::array<float, 8> rms{};
+	ComputeEmgSample(sample, state, filtered, rms);
+
+	{
+		std::lock_guard<std::mutex> lock(g_data_emg_filtered.mtx);
+		for (int ch = 0; ch < 8; ++ch)
+			g_data_emg_filtered.data[ch][iteration] = filtered[ch];
+	}
+	{
+		std::lock_guard<std::mutex> lock(g_data_emg_rms.mtx);
+		for (int ch = 0; ch < 8; ++ch)
+			g_data_emg_rms.data[ch][iteration] = rms[ch];
+	}
+
+	if (AdvanceRingIndex(state))
+	{
+		std::lock_guard<std::mutex> disp_lock(g_disp_iteration.mtx);
+		g_disp_iteration.integer++;
+	}
+}
+
+// Kozos belepesi pont: rogzites, nyers puffer, majd a mod szerinti feldolgozas.
+static void ProcessSample(const std::array<float, 8>& sample, AcquisitionState& state, bool async_frequency_update)
+{
+	RecordSample(sample);   // nyers minta rogzitese, meg a feldolgozas elott
+
+	const int iteration = state.iteration;
+
+	{
+		std::lock_guard<std::mutex> raw_lock(g_data_raw.mtx);
+		for (int i = 0; i < 8; ++i)
+			g_data_raw.data[i][iteration] = sample[i];
+	}
+
+	if (g_signal_mode.load() == SignalMode::EMG)
+		ProcessEmgSample(sample, state, iteration);
+	else
+		ProcessEegSample(sample, state, iteration, async_frequency_update);
 
 	{
 		std::lock_guard<std::mutex> int_lock(g_int.mtx);
@@ -1939,6 +2391,63 @@ static float ParseSamplingRateHeader(const std::string& line, float fallback)
 	}
 }
 
+// A "# device=..." sort a rogzites irja a fajl elejere.
+static bool ParseDeviceHeader(const std::string& line, std::string& out_device)
+{
+	static const std::string prefix = "# device=";
+	if (line.size() <= prefix.size() || line.compare(0, prefix.size(), prefix) != 0)
+		return false;
+
+	std::string value = line.substr(prefix.size());
+
+	// Sorvegi szemet (CR, szokoz) levagasa.
+	while (!value.empty() && std::isspace((unsigned char)value.back()))
+		value.pop_back();
+
+	if (value.empty())
+		return false;
+
+	out_device = value;
+	return true;
+}
+
+struct RecordingHeader
+{
+	float sampling_rate = 250.0f;
+	std::string device;                   // ures: ismeretlen (regi felvetel)
+	SignalMode mode = SignalMode::EEG;
+};
+
+// A fajl elejen allo "#" sorokbol olvassa ki a mintavetelt es az eszkozt, majd
+// visszatekeri a streamet, hogy a hivo elolrol dolgozhassa fel a fajlt.
+// Fejlec nelkuli (regi vagy idegen) fajlnal marad a 250 Hz es az EEG mod.
+static RecordingHeader ReadRecordingHeader(std::istream& stream)
+{
+	RecordingHeader header;
+
+	const std::streampos start = stream.tellg();
+
+	std::string line;
+	int inspected = 0;
+	while (inspected < 8 && std::getline(stream, line))
+	{
+		if (line.empty() || line[0] != '#')
+			break;
+
+		header.sampling_rate = ParseSamplingRateHeader(line, header.sampling_rate);
+		ParseDeviceHeader(line, header.device);
+		inspected++;
+	}
+
+	stream.clear();
+	stream.seekg(start);
+
+	if (header.device == "armband")
+		header.mode = SignalMode::EMG;
+
+	return header;
+}
+
 static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::string& error)
 {
 	std::ifstream file(path);
@@ -1951,16 +2460,16 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 	std::shared_ptr<Recording> rec = std::make_shared<Recording>();
 	rec->path = path;
 
+	// Mintavetel es eszkoz a fajl eleji "#" sorokbol; ugyanaz az olvaso, mint a
+	// valos ideju lejatszasnal.
+	const RecordingHeader header = ReadRecordingHeader(file);
+	rec->sampling_rate = header.sampling_rate;
+	rec->device = header.device;
+	rec->mode = header.mode;
+
 	std::string line;
-	bool first_line = true;
 	while (std::getline(file, line))
 	{
-		if (first_line)
-		{
-			first_line = false;
-			rec->sampling_rate = ParseSamplingRateHeader(line, rec->sampling_rate);
-		}
-
 		std::array<float, 8> sample{};
 		if (!TryParseCsvRow(line, sample))
 		{
@@ -1984,7 +2493,39 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 	// nyers gorbebol - ugyanugy, ahogy az elo Raw nezet teszi.
 	// Ugyanazok a szurok, mint az elo agon: az AcquisitionState allitja be oket,
 	// igy a szuroparameterek egy helyen maradnak.
-	AcquisitionState state((double)rec->sampling_rate);
+	AcquisitionState state((double)rec->sampling_rate, 0, rec->mode);
+
+	// Armband-felvetel: EMG-profil, az alfa/theta/beta elemzesnek izomjelen
+	// nincs ertelme. Ugyanaz a ComputeEmgSample fut, mint az elo agon.
+	if (rec->mode == SignalMode::EMG)
+	{
+		for (int ch = 0; ch < 8; ++ch)
+		{
+			rec->emg_filtered[ch].resize(n);
+			rec->emg_rms[ch].resize(n);
+		}
+
+		std::array<float, 8> sample{};
+		std::array<float, 8> filtered{};
+		std::array<float, 8> rms{};
+
+		for (size_t i = 0; i < n; ++i)
+		{
+			for (int ch = 0; ch < 8; ++ch)
+				sample[ch] = rec->raw[ch][i];
+
+			ComputeEmgSample(sample, state, filtered, rms);
+
+			for (int ch = 0; ch < 8; ++ch)
+			{
+				rec->emg_filtered[ch][i] = filtered[ch];
+				rec->emg_rms[ch][i] = rms[ch];
+			}
+		}
+
+		RemoveChannelMean(rec->raw);
+		return rec;
+	}
 
 	for (int ch = 0; ch < 8; ++ch)
 	{
@@ -2132,14 +2673,31 @@ static void RunMindRoveAcquisition()
 		SetSamplingRate((float)sampling_rate);   // FS/DT/WINDOW_SEC atvezetese (MindRove jellemzoen 500 Hz)
 		std::cout << "Sampling Rate: " << sampling_rate << " Hz" << std::endl;
 
+		// A board descriptor az arc-ra es az armbandre ugyanaz (kozos board ID),
+		// ezert a csatornalistat is ugyanugy kapjuk. Kiirjuk, amit az eszkoz
+		// tenylegesen jelent, mert ez az egyetlen tampont a kiosztashoz.
 		const std::vector<int> eeg_channels = BoardShim::get_eeg_channels(MINDROVE_BOARD_ID);
-		if (eeg_channels.size() < 8)
+		const std::vector<int> emg_channels = BoardShim::get_emg_channels(MINDROVE_BOARD_ID);
+		std::cout << "MindRove device: " << MindRoveDeviceName(CurrentMindRoveDevice())
+			<< ", eeg channels: " << eeg_channels.size()
+			<< ", emg channels: " << emg_channels.size() << std::endl;
+
+		if (eeg_channels.empty())
 		{
-			SetAcquisitionError("MindRove board returned fewer than 8 EEG channels.");
+			SetAcquisitionError("MindRove board returned no data channels.");
 			return;
 		}
 
-		AcquisitionState state(FS);
+		// Az arc kevesebb hasznos csatornat is adhat, mint 8; ez nem hiba. A
+		// hianyzo helyeket nullaval toltjuk, hogy a fix 8-as tomb-meret maradjon.
+		const int usable_channels = std::min((int)eeg_channels.size(), 8);
+		if (usable_channels < 8)
+		{
+			std::cout << "Only " << usable_channels
+				<< " channels reported; the rest will be zero-filled." << std::endl;
+		}
+
+		AcquisitionState state(FS, 0, g_signal_mode.load());
 
 		board.prepare_session();
 		session_prepared = true;
@@ -2166,8 +2724,8 @@ static void RunMindRoveAcquisition()
 
 			for (int sample_index = 0; sample_index < sample_count && g_acq_running; ++sample_index)
 			{
-				std::array<float, 8> sample{};
-				for (int ch = 0; ch < 8; ++ch)
+				std::array<float, 8> sample{};   // a nem jelentett csatornak nullak maradnak
+				for (int ch = 0; ch < usable_channels; ++ch)
 					sample[ch] = static_cast<float>(data(eeg_channels[ch], sample_index));
 
 				ProcessSample(sample, state, false);
@@ -2210,24 +2768,19 @@ static void RunCsvAcquisition()
 		return;
 	}
 
-	// A mintavetelt a fajl elso soraban levo "# fs=..." adja meg, ha van; enelkul
-	// (regebbi vagy idegen felvetel) marad a 250 Hz. Enelkul egy 500 Hz-es
-	// MindRove felvetel feleakkora sebesseggel es feleakkora frekvenciakkal
-	// jatszodna vissza. A Review ag ugyanezt a fuggvenyt hasznalja.
-	float file_rate = 250.0f;
-	{
-		std::string first_line;
-		if (std::getline(file, first_line))
-			file_rate = ParseSamplingRateHeader(first_line, file_rate);
+	// A mintavetelt es az eszkozt a fajl eleji "#" sorok adjak meg, ha vannak;
+	// enelkul (regebbi vagy idegen felvetel) marad a 250 Hz es az EEG mod.
+	// Armband-felvetelt EMG-modban kell visszajatszani, kulonben az alfa/theta/
+	// beta elemzes futna ra, aminek izomjelen nincs ertelme.
+	const RecordingHeader header = ReadRecordingHeader(file);
+	SetSamplingRate(header.sampling_rate);
+	g_signal_mode.store(header.mode);
 
-		file.clear();                      // az esetleges eof torlese
-		file.seekg(0, std::ios::beg);      // vissza a fajl elejere
-	}
-	SetSamplingRate(file_rate);
+	std::cout << "Reading CSV file: " << csv_path << " @ " << header.sampling_rate << " Hz, device: "
+		<< (header.device.empty() ? "unknown" : header.device)
+		<< (header.mode == SignalMode::EMG ? " (EMG mode)" : "") << std::endl;
 
-	std::cout << "Reading CSV file: " << csv_path << " @ " << file_rate << " Hz" << std::endl;
-
-	AcquisitionState state(FS);
+	AcquisitionState state(FS, 0, g_signal_mode.load());
 	SamplePacer pacer(FS);
 	std::string line;
 	size_t csv_rows_read = 0;
@@ -2271,7 +2824,7 @@ static void RunTestAcquisition()
 	// Szintetikus jel: 250 Hz, 40 sec-es szemnyitas/szemcsukas ciklussal.
 	SetSamplingRate(250.0f);
 
-	AcquisitionState state(FS);
+	AcquisitionState state(FS, 0, g_signal_mode.load());
 	SamplePacer pacer(FS);
 	float t = 0.0f;
 
@@ -2467,7 +3020,14 @@ void Data_aquisition()
 {
 	InitializeAcquisitionBuffers();
 
-	switch (CurrentSource())
+	const Source source = CurrentSource();
+
+	// A modot az adataramlas elott kell beallitani, ugyanugy, mint a
+	// mintaveteli ratat. A CSV ag ezt felulirhatja a fajl "# device=" fejlece
+	// alapjan, mielott az elso mintat feldolgozna.
+	g_signal_mode.store(SignalModeFor(source, CurrentMindRoveDevice()));
+
+	switch (source)
 	{
 	case Source::MINDROVE:
 		RunMindRoveAcquisition();   // az FS-t a get_sampling_rate szerint allitja
