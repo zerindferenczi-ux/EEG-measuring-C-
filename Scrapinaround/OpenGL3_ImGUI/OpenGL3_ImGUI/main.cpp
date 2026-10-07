@@ -803,13 +803,56 @@ static int SettlingSampleCount()
 	return std::min((int)(FS * SETTLING_SEC), fft_sample_size / 2);
 }
 
-// A fuggoleges tengely robusztus beallitasa.
+// A fuggoleges tengely beallitasa. Ketfele kell belole:
 //
-// A sima min/max (auto-fit) egyetlen meresi mutermekre - elektroda-pattanas,
-// mozgas - rea all, es a valodi jel egy teljes ablakon at lapos vonalla
-// zsugorodik, amig a tuske ki nem gordul. Ezert nem a szelsoertekekre
-// skalazunk, hanem percentilisekre: a jel tulnyomo resze hatarozza meg a
-// tartomanyt, a ritka kiugro ertekek egyszeruen kilognak a kepbol.
+//  - Robust: a nyers es szurt csatornajelekre. Ott egy elektroda-pattanas vagy
+//    mozgasi mutermek nem resze a vizsgalt jelnek: ha a tengely rea all, a
+//    valodi jel egy teljes ablakon at lapos vonalla zsugorodik. Ezert nem a
+//    szelsoertekekre skalazunk, hanem percentilisekre - a jel tulnyomo resze
+//    hatarozza meg a tartomanyt, a ritka kiugrasok kilognak a kepbol.
+//  - Full: a szarmaztatott gorbekre (alfa/mu RMS, theta/beta arany). Ott a
+//    kiugro ertek nem zaj, hanem maga az eredmeny - egy hirtelen megugro arany
+//    epp az, amit nezni akarunk -, ezert nem szabad levagni.
+enum class AxisScaling { Robust, Full };
+
+// Szelsoertekek kis rahagyassal; a NaN-okat (varrat-kihagyas) atlepi.
+template <typename T>
+static bool ComputeFullRange(const std::vector<T>& data, int begin, int end,
+	int stride, double& out_min, double& out_max)
+{
+	if (stride < 1)
+		stride = 1;
+
+	bool any = false;
+	double lo = 0.0;
+	double hi = 0.0;
+	for (int i = begin; i < end; i += stride)
+	{
+		const double value = (double)data[i];
+		if (!std::isfinite(value))
+			continue;
+
+		if (!any)
+		{
+			lo = value;
+			hi = value;
+			any = true;
+			continue;
+		}
+
+		lo = std::min(lo, value);
+		hi = std::max(hi, value);
+	}
+
+	if (!any || !(hi > lo))
+		return false;
+
+	const double margin = (hi - lo) * 0.05;
+	out_min = lo - margin;
+	out_max = hi + margin;
+	return true;
+}
+
 static constexpr double ROBUST_LOW_PERCENTILE = 0.02;
 static constexpr double ROBUST_HIGH_PERCENTILE = 0.98;
 static constexpr double ROBUST_RANGE_SCALE = 2.0;    // a 2-98%-os sav ketszerese
@@ -855,11 +898,21 @@ static bool ComputeRobustRange(const std::vector<T>& data, int begin, int end,
 	return true;
 }
 
+template <typename T>
+static bool ComputeAxisRange(AxisScaling scaling, const std::vector<T>& data,
+	int begin, int end, int stride, double& out_min, double& out_max)
+{
+	return (scaling == AxisScaling::Full)
+		? ComputeFullRange(data, begin, end, stride, out_min, out_max)
+		: ComputeRobustRange(data, begin, end, stride, out_min, out_max);
+}
+
 // BeginPlot utan, a rajzolas elott hivando. Igazzal ter vissza, ha rogzitette
 // a tengelyt.
 template <typename T>
 static bool SetupSignalAxes(const char* x_label, const char* y_label,
-	const std::vector<T>& data, int display_iteration, int write_index)
+	const std::vector<T>& data, int display_iteration, int write_index,
+	AxisScaling scaling = AxisScaling::Robust)
 {
 	// Az elso ablakban csak a beallasi szakaszon tuli, mar megirt reszt nezzuk;
 	// kesobb a teljes puffer ervenyes adat.
@@ -870,7 +923,7 @@ static bool SetupSignalAxes(const char* x_label, const char* y_label,
 
 	double lo = 0.0;
 	double hi = 0.0;
-	const bool fixed_y = ComputeRobustRange(data, begin, end, 1, lo, hi);
+	const bool fixed_y = ComputeAxisRange(scaling, data, begin, end, 1, lo, hi);
 
 	ImPlot::SetupAxes(x_label, y_label, PLOT_AXIS_FLAGS,
 		fixed_y ? ImPlotAxisFlags_None : PLOT_AXIS_FLAGS);
@@ -1265,7 +1318,8 @@ static void DrawOccipitalAlpha()
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
 	if (ImPlot::BeginPlot(profile->alpha_plot_title.c_str(), ImVec2(-1, -1), PLOT_FLAGS))
 	{
-		SetupSignalAxes("sec", "uV", alpha_rms, iteration, local_index);
+		// A csucs itt az eredmeny resze, nem mutermek: nem vagjuk le.
+		SetupSignalAxes("sec", "uV", alpha_rms, iteration, local_index, AxisScaling::Full);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		ImPlot::PlotLine("RMS", alpha_rms.data(), (int)alpha_rms.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
@@ -1503,7 +1557,7 @@ static void DrawThetaBetaRatio()
 
 	if (ImPlot::BeginPlot(profile->ratio_plot_title.c_str(), ImVec2(-1, -1), PLOT_FLAGS))
 	{
-		SetupSignalAxes("sec", "theta/beta", local_ratio, iteration, local_index);
+		SetupSignalAxes("sec", "theta/beta", local_ratio, iteration, local_index, AxisScaling::Full);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		ImPlot::PlotLine("Theta/Beta", local_ratio.data(), (int)local_ratio.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
@@ -1566,7 +1620,8 @@ static void PlotVisibleRange(const char* label, const std::vector<T>& data, doub
 // tobbe a szamitas, mint a kirajzolas.
 template <typename T>
 static void SetupReviewAxes(const char* y_label, const std::vector<T>& data,
-	double dt, double* x_min, double* x_max)
+	double dt, double* x_min, double* x_max,
+	AxisScaling scaling = AxisScaling::Robust)
 {
 	double lo = 0.0;
 	double hi = 0.0;
@@ -1584,7 +1639,7 @@ static void SetupReviewAxes(const char* y_label, const std::vector<T>& data,
 		if (visible >= 2)
 		{
 			const int stride = std::max(1, visible / REVIEW_MAX_POINTS);
-			fixed_y = ComputeRobustRange(data, begin, end, stride, lo, hi);
+			fixed_y = ComputeAxisRange(scaling, data, begin, end, stride, lo, hi);
 		}
 	}
 
@@ -1662,7 +1717,9 @@ static void DrawReviewSinglePlot(const char* plot_title, const char* y_label,
 {
 	if (ImPlot::BeginPlot(plot_title, ImVec2(-1, -1), REVIEW_PLOT_FLAGS))
 	{
-		SetupReviewAxes(y_label, data, 1.0 / sampling_rate, x_min, x_max);
+		// Ezt a ket gorbet (alfa/mu RMS, theta/beta arany) a Full skalazas kapja:
+		// a kiugrasok a felvetel reszei, nem mutermekek.
+		SetupReviewAxes(y_label, data, 1.0 / sampling_rate, x_min, x_max, AxisScaling::Full);
 
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		PlotVisibleRange(plot_title, data, 1.0 / sampling_rate);
