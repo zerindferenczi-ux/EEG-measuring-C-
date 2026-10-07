@@ -300,6 +300,7 @@ SharedInt g_int;
 SharedInt g_disp_iteration;
 SharedVector g_points;
 SharedVector g_theta_beta_ratio;
+SharedVector g_alpha_rms;         // occipitalis alfa / kozponti mu RMS
 
 // ---------------------------------------------------------------------------
 // Akvizicios munkamenet.
@@ -549,6 +550,61 @@ static void StopReview();
 // szalrol mintankent. A formatum megegyezik a Teszt/ alatti felvetelekkel,
 // igy a rogzitett fajl a Source::CSV agon visszajatszhato.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Fajlnyitas ekezetes utvonallal.
+//
+// Az ImGui szovegmezoje UTF-8-at ad vissza, a narrow std::ifstream/ofstream
+// viszont a rendszer ANSI kodlapjaban (magyar Windowson CP1250) ertelmezi a
+// nevet. Egy "..\Teszt\Balint\Focus.csv" utvonal igy soha nem nyilik meg: az
+// "a" ket UTF-8 bajtja (C3 A1) nem az az egy CP1250 bajt (E1), amit a
+// fajlrendszer var - a program "Error opening CSV file"-t ir ki, holott a fajl
+// ott van. Ezert minden fajlnyitas elott UTF-16-ra alakitunk, es az MSVC szeles
+// karakteres overloadjat hasznaljuk. Ha a szoveg nem ervenyes UTF-8 (pl. valaki
+// ANSI kodlapu utvonalat illeszt be), marad a regi, narrow ut.
+// ---------------------------------------------------------------------------
+static bool TryUtf8ToWide(const std::string& text, std::wstring& out)
+{
+	out.clear();
+	if (text.empty())
+		return true;
+
+	const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		text.data(), (int)text.size(), nullptr, 0);
+	if (needed <= 0)
+		return false;
+
+	out.resize((size_t)needed);
+	return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+		text.data(), (int)text.size(), &out[0], needed) == needed;
+}
+
+static void OpenInputFile(std::ifstream& file, const std::string& path)
+{
+	std::wstring wide;
+	if (TryUtf8ToWide(path, wide))
+		file.open(wide.c_str(), std::ios::in);
+	else
+		file.open(path.c_str(), std::ios::in);
+}
+
+static void OpenOutputFile(std::ofstream& file, const std::string& path)
+{
+	std::wstring wide;
+	if (TryUtf8ToWide(path, wide))
+		file.open(wide.c_str(), std::ios::out | std::ios::trunc);
+	else
+		file.open(path.c_str(), std::ios::out | std::ios::trunc);
+}
+
+static void CreateDirectoryUtf8(const std::string& path)
+{
+	std::wstring wide;
+	if (TryUtf8ToWide(path, wide))
+		CreateDirectoryW(wide.c_str(), nullptr);
+	else
+		CreateDirectoryA(path.c_str(), nullptr);
+}
+
 struct Recorder
 {
 	std::mutex mtx;
@@ -588,10 +644,10 @@ static bool StartRecording()
 	if (g_recorder.file.is_open())
 		return true;
 
-	CreateDirectoryA(RECORD_DIR, nullptr);   // ha mar letezik, a hibat szandekosan elnyeljuk
+	CreateDirectoryUtf8(RECORD_DIR);   // ha mar letezik, a hibat szandekosan elnyeljuk
 
 	const std::string path = MakeRecordingPath();
-	g_recorder.file.open(path.c_str(), std::ios::out | std::ios::trunc);
+	OpenOutputFile(g_recorder.file, path);
 	if (!g_recorder.file.is_open())
 	{
 		std::cerr << "Error creating recording file: " << path << "\n";
@@ -738,65 +794,83 @@ static void SetupNextPlotView(bool display_window_changed)
 //
 // Egy munkamenet elejen a puffer elejere a szurok beallasi tranziense es a nyers
 // jel indulasi ugrasa kerul (a teszt-CSV elso soraiban pl. 100 000 uV korul).
-// Az auto-fit erre all ra, es a valodi jel lapos vonalla zsugorodik. A tranziens
-// az elso ablak vegeig bent marad a korpufferben, ezert nem eleg a beallasi
-// masodpercre vedekezni: az ELSO ablakban rogzitjuk a tengelyt, meghozza a
-// beallasi szakaszon TULI mintak tartomanyahoz. A masodik ablaktol a tranziens
-// mar felul lett irva, ott mehet a szokasos auto-fit.
+// A tranziens az elso ablak vegeig bent marad a korpufferben, ezert az ELSO
+// ablakban a beallasi szakaszt kihagyjuk a tengelyszamitasbol. A masodik
+// ablaktol a tranziens mar felul lett irva, ott a teljes puffer ervenyes.
 // ---------------------------------------------------------------------------
 static int SettlingSampleCount()
 {
 	return std::min((int)(FS * SETTLING_SEC), fft_sample_size / 2);
 }
 
+// A fuggoleges tengely robusztus beallitasa.
+//
+// A sima min/max (auto-fit) egyetlen meresi mutermekre - elektroda-pattanas,
+// mozgas - rea all, es a valodi jel egy teljes ablakon at lapos vonalla
+// zsugorodik, amig a tuske ki nem gordul. Ezert nem a szelsoertekekre
+// skalazunk, hanem percentilisekre: a jel tulnyomo resze hatarozza meg a
+// tartomanyt, a ritka kiugro ertekek egyszeruen kilognak a kepbol.
+static constexpr double ROBUST_LOW_PERCENTILE = 0.02;
+static constexpr double ROBUST_HIGH_PERCENTILE = 0.98;
+static constexpr double ROBUST_RANGE_SCALE = 2.0;    // a 2-98%-os sav ketszerese
+
 template <typename T>
-static bool ComputeSettledRange(const std::vector<T>& data, int write_index, double& out_min, double& out_max)
+static bool ComputeRobustRange(const std::vector<T>& data, int begin, int end,
+	int stride, double& out_min, double& out_max)
 {
-	const int begin = SettlingSampleCount();
-	const int end = std::min((int)data.size(), write_index);
-	if (end - begin < 2)
-		return false;
+	if (stride < 1)
+		stride = 1;
 
-	// A varrat-kihagyas NaN-okat tesz a tombbe; azokat at kell lepni, kulonben
-	// a min/max NaN-na valna es a tengely hasznalhatatlan lenne.
-	bool any = false;
-	T lo = 0;
-	T hi = 0;
-	for (int i = begin; i < end; ++i)
+	// A varrat-kihagyas NaN-okat tesz a tombbe; azokat ki kell szurni.
+	std::vector<double> valid;
+	valid.reserve(std::max(0, (end - begin) / stride + 1));
+	for (int i = begin; i < end; i += stride)
 	{
-		if (!std::isfinite((double)data[i]))
-			continue;
-
-		if (!any)
-		{
-			lo = data[i];
-			hi = data[i];
-			any = true;
-			continue;
-		}
-
-		lo = std::min(lo, data[i]);
-		hi = std::max(hi, data[i]);
+		const double value = (double)data[i];
+		if (std::isfinite(value))
+			valid.push_back(value);
 	}
 
-	if (!any || !(hi > lo))
+	if (valid.size() < 8)
 		return false;
 
-	const double margin = (double)(hi - lo) * 0.1;
-	out_min = (double)lo - margin;
-	out_max = (double)hi + margin;
+	const size_t low_index = (size_t)(valid.size() * ROBUST_LOW_PERCENTILE);
+	const size_t high_index = std::min(valid.size() - 1, (size_t)(valid.size() * ROBUST_HIGH_PERCENTILE));
+
+	std::nth_element(valid.begin(), valid.begin() + low_index, valid.end());
+	const double low = valid[low_index];
+	std::nth_element(valid.begin(), valid.begin() + high_index, valid.end());
+	const double high = valid[high_index];
+
+	if (!(high > low))
+		return false;
+
+	// A savot kitagitjuk, hogy a jel normal csucsai is belefojenek, es csak a
+	// nagysagrendekkel nagyobb mutermek logjon ki.
+	const double center = (low + high) * 0.5;
+	const double half = (high - low) * 0.5 * ROBUST_RANGE_SCALE;
+
+	out_min = center - half;
+	out_max = center + half;
 	return true;
 }
 
-// A fuggoleges tengelyt az elso ablakban rogziti, kesobb auto-fit-et hasznal.
-// BeginPlot utan, a rajzolas elott hivando. Igazzal ter vissza, ha rogzitett.
+// BeginPlot utan, a rajzolas elott hivando. Igazzal ter vissza, ha rogzitette
+// a tengelyt.
 template <typename T>
 static bool SetupSignalAxes(const char* x_label, const char* y_label,
 	const std::vector<T>& data, int display_iteration, int write_index)
 {
+	// Az elso ablakban csak a beallasi szakaszon tuli, mar megirt reszt nezzuk;
+	// kesobb a teljes puffer ervenyes adat.
+	const int begin = (display_iteration == 0) ? SettlingSampleCount() : 0;
+	const int end = (display_iteration == 0)
+		? std::min((int)data.size(), write_index)
+		: (int)data.size();
+
 	double lo = 0.0;
 	double hi = 0.0;
-	const bool fixed_y = (display_iteration == 0) && ComputeSettledRange(data, write_index, lo, hi);
+	const bool fixed_y = ComputeRobustRange(data, begin, end, 1, lo, hi);
 
 	ImPlot::SetupAxes(x_label, y_label, PLOT_AXIS_FLAGS,
 		fixed_y ? ImPlotAxisFlags_None : PLOT_AXIS_FLAGS);
@@ -1158,15 +1232,16 @@ static void DrawChannelGrid(const char* grid_id, SharedData& source, const char*
 }
 
 // Occipitalis alpha RMS (CH6-CH7-CH8 atlaga).
+// Az RMS-t NEM itt szamoljuk: az akvizicios szal irja mintankent a korpufferbe,
+// ugyanugy, mint a theta/beta aranyt. Itt csak kimasoljuk es kirajzoljuk.
 static void DrawOccipitalAlpha()
 {
-	std::array<std::vector<float>, 8> local_data;
+	std::vector<double> alpha_rms;
 	int local_index = 0;
 	int iteration = 0;
 	{
-		std::lock_guard<std::mutex> lock(g_data.mtx);
-		for (int i = 0; i < 8; i++)
-			local_data[i] = g_data.data[i];
+		std::lock_guard<std::mutex> lock(g_alpha_rms.mtx);
+		alpha_rms = g_alpha_rms.points;
 	}
 	{
 		std::lock_guard<std::mutex> int_lock(g_int.mtx);
@@ -1177,14 +1252,7 @@ static void DrawOccipitalAlpha()
 		iteration = g_disp_iteration.integer;
 	}
 
-	// 1 masodperces RMS ablak a forras sajat mintaveteleval. Eddig fixen 250 minta
-	// volt, ami 500 Hz-en (MindRove) fel masodpercet jelentett, holott a szandek
-	// - a komment szerint is - egy masodperc volt. Ugyanazt a kozos, gorgo
-	// osszeges valtozatot hasznaljuk, mint a review ag.
 	const std::shared_ptr<const ChannelProfile> profile = CurrentProfile();
-
-	static std::vector<float> occ_alpha_rms;
-	ComputeAlphaGroupRms(local_data, profile->alpha_channels, (int)FS, occ_alpha_rms);
 
 	if (profile->is_central_mu)
 	{
@@ -1197,9 +1265,9 @@ static void DrawOccipitalAlpha()
 	SetupNextPlotView(HasDisplayWindowChanged("##occ_alpha_tab", iteration));
 	if (ImPlot::BeginPlot(profile->alpha_plot_title.c_str(), ImVec2(-1, -1), PLOT_FLAGS))
 	{
-		SetupSignalAxes("sec", "uV", occ_alpha_rms, iteration, local_index);
+		SetupSignalAxes("sec", "uV", alpha_rms, iteration, local_index);
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
-		ImPlot::PlotLine("RMS", occ_alpha_rms.data(), (int)occ_alpha_rms.size(),
+		ImPlot::PlotLine("RMS", alpha_rms.data(), (int)alpha_rms.size(),
 			DT, WINDOW_SEC * iteration, ImPlotItemFlags_NoLegend);
 		PlotWriteCursor(local_index, iteration);
 		ImPlot::EndPlot();
@@ -1491,6 +1559,46 @@ static void PlotVisibleRange(const char* label, const std::vector<T>& data, doub
 		0, (int)(stride * sizeof(T)));
 }
 
+// A review-ben a lathato szakaszra szamolunk robusztus Y-tartomanyt. A bemenet
+// itt nem korpuffer, hanem a teljes felvetel, ezert a lathato indextartomanyt az
+// osszekotott X-hatarokbol allitjuk elo - ugyanugy, ahogy a rajzolas teszi -, es
+// ugyanazzal a ritkitassal mintavetelezunk. Igy egy oras felvetelnel sem kerul
+// tobbe a szamitas, mint a kirajzolas.
+template <typename T>
+static void SetupReviewAxes(const char* y_label, const std::vector<T>& data,
+	double dt, double* x_min, double* x_max)
+{
+	double lo = 0.0;
+	double hi = 0.0;
+	bool fixed_y = false;
+
+	const int count = (int)data.size();
+	if (count >= 2)
+	{
+		int begin = (int)std::floor(*x_min / dt) - 1;
+		int end = (int)std::ceil(*x_max / dt) + 2;
+		begin = std::max(0, std::min(begin, count));
+		end = std::max(begin, std::min(end, count));
+
+		const int visible = end - begin;
+		if (visible >= 2)
+		{
+			const int stride = std::max(1, visible / REVIEW_MAX_POINTS);
+			fixed_y = ComputeRobustRange(data, begin, end, stride, lo, hi);
+		}
+	}
+
+	ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None,
+		fixed_y ? ImPlotAxisFlags_None : ImPlotAxisFlags_AutoFit);
+
+	// Az ImPlot innen olvassa a tartomanyt, es a felhasznalo gorgetese/nagyitasa
+	// utan ide is irja vissza.
+	ImPlot::SetupAxisLinks(ImAxis_X1, x_min, x_max);
+
+	if (fixed_y)
+		ImPlot::SetupAxisLimits(ImAxis_Y1, lo, hi, ImPlotCond_Always);
+}
+
 static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 	const std::array<std::vector<float>, 8>& data, const char* y_label,
 	bool show_alpha_peaks, double* x_min, double* x_max)
@@ -1509,10 +1617,7 @@ static void DrawReviewChannelGrid(const char* grid_id, const Recording& rec,
 
 			if (ImPlot::BeginPlot(plot_title.c_str(), ImVec2(), REVIEW_PLOT_FLAGS))
 			{
-				ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
-				// Az ImPlot innen olvassa a tartomanyt, es a felhasznalo
-				// gorgetese/nagyitasa utan ide is irja vissza.
-				ImPlot::SetupAxisLinks(ImAxis_X1, x_min, x_max);
+				SetupReviewAxes(y_label, data[ch], dt, x_min, x_max);
 
 				ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 				PlotVisibleRange(plot_title.c_str(), data[ch], dt);
@@ -1557,8 +1662,7 @@ static void DrawReviewSinglePlot(const char* plot_title, const char* y_label,
 {
 	if (ImPlot::BeginPlot(plot_title, ImVec2(-1, -1), REVIEW_PLOT_FLAGS))
 	{
-		ImPlot::SetupAxes("sec", y_label, ImPlotAxisFlags_None, ImPlotAxisFlags_AutoFit);
-		ImPlot::SetupAxisLinks(ImAxis_X1, x_min, x_max);
+		SetupReviewAxes(y_label, data, 1.0 / sampling_rate, x_min, x_max);
 
 		ImPlot::SetNextLineStyle(SIGNAL_LINE_COLOR, SIGNAL_LINE_WEIGHT);
 		PlotVisibleRange(plot_title, data, 1.0 / sampling_rate);
@@ -2407,6 +2511,14 @@ struct AcquisitionState
 	// ("kb. 48 ms @ 250 Hz"), ami 500 Hz-en csak 24 ms-ot jelentett.
 	int refractory_samples = 12;
 
+	// Az alfa/mu RMS gorgo allapota. Mintankent frissul, mint a theta/beta
+	// arany; igy minden pont a sajat idopillanatahoz tartozik.
+	std::vector<float> alpha_rms_history;
+	double alpha_rms_sumsq = 0.0;
+	int alpha_rms_window = 1;
+	int alpha_rms_index = 0;
+	int alpha_rms_count = 0;
+
 	AcquisitionState(double sampling_rate, int phase_shift_degrees = 0,
 		SignalMode mode = SignalMode::EEG,
 		const ChannelProfile& channel_profile = ChannelProfile())
@@ -2425,6 +2537,13 @@ struct AcquisitionState
 		}
 
 		refractory_samples = std::max(1, (int)std::round(0.048 * sampling_rate));
+
+		// 1 masodperces RMS ablak a forras sajat mintaveteleval.
+		alpha_rms_window = std::max(1, (int)std::round(sampling_rate));
+		alpha_rms_history.assign(alpha_rms_window, 0.0f);
+		alpha_rms_sumsq = 0.0;
+		alpha_rms_index = 0;
+		alpha_rms_count = 0;
 
 		active_channels.fill(false);
 		for (int ch = 0; ch < profile.active_count && ch < 8; ++ch)
@@ -2608,6 +2727,7 @@ static void InitializeAcquisitionBuffers()
 	InitializeSharedData(g_data_emg_filtered);
 	InitializeSharedData(g_data_emg_rms);
 	InitializeSharedVector(g_theta_beta_ratio);
+	InitializeSharedVector(g_alpha_rms);
 }
 
 // ---------------------------------------------------------------------------
@@ -2758,7 +2878,37 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 	}
 
 	const size_t alpha_count = state.profile.alpha_channels.empty() ? 1 : state.profile.alpha_channels.size();
-	state.posterior_trace[iteration] = (float)(alpha_sum / alpha_count);
+	const float alpha_mean = (float)(alpha_sum / alpha_count);
+	state.posterior_trace[iteration] = alpha_mean;
+
+	// Az alfa/mu RMS-t itt, mintankent szamoljuk - ugyanugy, mint a theta/beta
+	// aranyt. Korabban a GUI szamolta ujra kepkockankent az EGESZ korpufferre,
+	// linearis tombkent kezelve: a csuszoablak igy atlogott a korpuffer
+	// varratan, es a write-kurzor korul a legfrissebb mintakat keverte az egy
+	// ablakkal regebbiekkel. Ettol torzult a gorbe a piros vonal kornyeken.
+	{
+		const float oldest = state.alpha_rms_history[state.alpha_rms_index];
+		state.alpha_rms_sumsq -= (double)oldest * (double)oldest;
+		state.alpha_rms_history[state.alpha_rms_index] = alpha_mean;
+		state.alpha_rms_sumsq += (double)alpha_mean * (double)alpha_mean;
+
+		if (state.alpha_rms_sumsq < 0.0)
+			state.alpha_rms_sumsq = 0.0;   // lebegopontos maradek levagasa
+
+		const int window_count = (state.alpha_rms_count < state.alpha_rms_window)
+			? state.alpha_rms_count + 1
+			: state.alpha_rms_window;
+
+		const double rms = std::sqrt(state.alpha_rms_sumsq / (double)window_count);
+
+		state.alpha_rms_index = (state.alpha_rms_index + 1) % state.alpha_rms_window;
+		if (state.alpha_rms_count < state.alpha_rms_window)
+			state.alpha_rms_count++;
+
+		std::lock_guard<std::mutex> alpha_lock(g_alpha_rms.mtx);
+		if (iteration >= 0 && iteration < (int)g_alpha_rms.points.size())
+			g_alpha_rms.points[iteration] = rms;
+	}
 
 	{
 		std::lock_guard<std::mutex> points_lock(g_points.mtx);
@@ -3050,7 +3200,8 @@ static ChannelProfile ProfileFromHeader(const RecordingHeader& header)
 
 static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::string& error)
 {
-	std::ifstream file(path);
+	std::ifstream file;
+	OpenInputFile(file, path);
 	if (!file.is_open())
 	{
 		error = "Error opening recording: " + path;
@@ -3404,7 +3555,8 @@ static void RunCsvAcquisition()
 {
 	const std::string csv_path = CurrentCsvPath();
 
-	std::ifstream file(csv_path);
+	std::ifstream file;
+	OpenInputFile(file, csv_path);
 	if (!file.is_open())
 	{
 		SetAcquisitionError("Error opening CSV file: " + csv_path);
@@ -3722,6 +3874,10 @@ void GUI11()
 
 int main(int, char**)
 {
+	// A GUI-bol jovo utvonalak UTF-8-asak; enelkul az ekezetes nevek a konzolon
+	// osszevissza karakterkent jelennek meg.
+	SetConsoleOutputCP(CP_UTF8);
+
 	// 1 ms-os idozito-granularitas a program teljes futasara (lasd SamplePacer).
 	TimerResolutionGuard timer_resolution;
 
