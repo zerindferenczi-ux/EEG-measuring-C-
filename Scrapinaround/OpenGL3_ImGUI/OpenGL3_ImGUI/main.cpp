@@ -64,11 +64,28 @@ static void SetSamplingRate(float fs)
 const int f_alpha_low = 8;
 const int f_alpha_high = 12;
 const int f_alpha_center = 10;
-const int filter_with = 2;
+const int filter_with = 4;                       // alfa savszelesseg: 10 +/- 2 Hz = 8-12 Hz (korabban 2 volt, azaz 9-11 Hz)
 const double f_theta_center = 5.5;
 const double f_theta_width = 3.0;
 const double f_beta_center = 21.5;
 const double f_beta_width = 17.0;
+
+// Delta es gamma. Ezt a kettot also/felso elkent irjuk le, a center/width paros
+// a szuro beallitasakor keszul belole - a gamma felso elet ugyanis a Nyquist
+// ala kell huzni, ahogy az EMG savnal is.
+//
+// A delta also ele 0.5 Hz, de az eloszures 1 Hz-es felulateresztoje ez ala mar
+// erosen csillapit: bekapcsolt eloszuressel a sav gyakorlatilag 1-4 Hz. Ha
+// valakit a 0.5-1 Hz-es resz is erdekel, a Preprocess fulon kell kikapcsolnia a
+// felulateresztot.
+const double f_delta_low = 0.5;
+const double f_delta_high = 4.0;
+
+// A gamma felso ele szandekosan 45 Hz: feljebb mar a halozati 50 Hz-es notch
+// vagja a savot, es a tenyleges jel helyett a notch atmeneti szakaszat
+// neznenk.
+const double f_gamma_low = 30.0;
+const double f_gamma_high = 45.0;
 const int chanel_count = 8;
 const double PI = 3.14159265358979323846;
 
@@ -211,8 +228,10 @@ struct SharedInt {
 
 SharedData g_data_raw;
 SharedData g_data;
+SharedData g_data_delta;
 SharedData g_data_theta;
 SharedData g_data_beta;
+SharedData g_data_gamma;
 SharedData g_data_pre;            // eloszurt jel (HP + notch + CAR)
 SharedData g_data_emg_filtered;   // armband: savszurt + notch-olt jel
 SharedData g_data_emg_rms;        // armband: RMS burkolo
@@ -486,9 +505,11 @@ struct Recording
 	std::string path;
 	float sampling_rate = 250.0f;
 	std::array<std::vector<float>, 8> raw;      // csatorna-atlag levonva, mint az elo Raw nezetben
+	std::array<std::vector<float>, 8> delta;
 	std::array<std::vector<float>, 8> alpha;
 	std::array<std::vector<float>, 8> theta;
 	std::array<std::vector<float>, 8> beta;
+	std::array<std::vector<float>, 8> gamma;
 	std::vector<float> occipital_rms;
 	std::vector<double> ratio;
 	std::vector<double> alpha_peak_times;   // masodpercben
@@ -1981,9 +2002,10 @@ private:
 			}
 			else
 			{
-				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				// Ugyanaz a sorrend, mint az elo nezetben: novekvo frekvencia.
+				if (ImGui::BeginTabItem("Delta 0.5-4 Hz"))
 				{
-					DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, &review_x_min, &review_x_max);
+					DrawReviewChannelGrid("##rv_delta", *rec, rec->delta, "microV", false, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Theta 4-7 Hz"))
@@ -1991,9 +2013,19 @@ private:
 					DrawReviewChannelGrid("##rv_theta", *rec, rec->theta, "microV", false, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
+				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				{
+					DrawReviewChannelGrid("##rv_alpha", *rec, rec->alpha, "microV", true, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
 				if (ImGui::BeginTabItem("Beta 13-30 Hz"))
 				{
 					DrawReviewChannelGrid("##rv_beta", *rec, rec->beta, "microV", false, &review_x_min, &review_x_max);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Gamma 30-45 Hz"))
+				{
+					DrawReviewChannelGrid("##rv_gamma", *rec, rec->gamma, "microV", false, &review_x_min, &review_x_max);
 					ImGui::EndTabItem();
 				}
 				// A felvetel sajat profilja adja a ful es a plot cimet.
@@ -2194,9 +2226,10 @@ private:
 			}
 			else
 			{
-				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				// A savfulek novekvo frekvencia szerint, balrol jobbra.
+				if (ImGui::BeginTabItem("Delta 0.5-4 Hz"))
 				{
-					DrawChannelGrid("##alpha_grid", g_data, "microV", false, true);
+					DrawChannelGrid("##delta_grid", g_data_delta, "microV", false, false);
 					ImGui::EndTabItem();
 				}
 				if (ImGui::BeginTabItem("Theta 4-7 Hz"))
@@ -2204,9 +2237,19 @@ private:
 					DrawChannelGrid("##theta_grid", g_data_theta, "microV", false, false);
 					ImGui::EndTabItem();
 				}
+				if (ImGui::BeginTabItem("Alpha 8-12 Hz"))
+				{
+					DrawChannelGrid("##alpha_grid", g_data, "microV", false, true);
+					ImGui::EndTabItem();
+				}
 				if (ImGui::BeginTabItem("Beta 13-30 Hz"))
 				{
 					DrawChannelGrid("##beta_grid", g_data_beta, "microV", false, false);
+					ImGui::EndTabItem();
+				}
+				if (ImGui::BeginTabItem("Gamma 30-45 Hz"))
+				{
+					DrawChannelGrid("##gamma_grid", g_data_gamma, "microV", false, false);
 					ImGui::EndTabItem();
 				}
 				// A ful neve a profilbol: arc-nal "Central mu RMS".
@@ -2303,19 +2346,18 @@ static bool Find_peak(const std::vector<float>& data, unsigned int idx, int& las
 }
 
 static double find_band_f(const std::vector<float>& ext_data, double fs, double band_low, double band_high, const char* label) {
-	std::vector<float> data = ext_data;
-	int N = data.size();
+	const int n_data = (int)ext_data.size();
 
-	if (N <= 0) {
+	if (n_data <= 1) {
 		return -1;
 	}
 
-	for (int i = 0; i < N*3; i++) {
-		data.push_back(0.0f);
-	}
+	// A Hann-ablakot a VALODI mintakra (n_data) alkalmazzuk, es csak utana
+	// egeszitjuk ki nullakkal 4-szeres hosszra. Korabban az ablak a mar kiegeszitett
+	// tombre keszult, igy az adat csak az ablak emelkedo negyedet kapta: a
+	// spektrum szivargott, es a csucsfrekvencia torzult.
+	const int N = n_data * 4;
 
-	N = data.size();
-	
 	// Allocate KISS FFT config
 	kiss_fft_cfg cfg = kiss_fft_alloc(N, false, nullptr, nullptr);
 	if (!cfg) {
@@ -2323,14 +2365,13 @@ static double find_band_f(const std::vector<float>& ext_data, double fs, double 
 		return 0.0;
 	}
 
-	// Prepare input and output buffers (complex)
-	std::vector<kiss_fft_cpx> in(N);
+	// Prepare input and output buffers (complex); a kiegeszito resz nulla marad
+	std::vector<kiss_fft_cpx> in(N, kiss_fft_cpx{ 0.0f, 0.0f });
 	std::vector<kiss_fft_cpx> out(N);
 
-	// Fill input, real samples, imag = 0
-	for (int i = 0; i < N; i++) {
-		double w = 0.5 * (1.0 - cos(2.0 * PI * i / (N - 1)));
-		in[i].r = static_cast<float>(data[i] * w);
+	for (int i = 0; i < n_data; i++) {
+		const double w = 0.5 * (1.0 - cos(2.0 * PI * i / (n_data - 1)));
+		in[i].r = static_cast<float>(ext_data[i] * w);
 		in[i].i = 0.0f;
 	}
 
@@ -2450,8 +2491,8 @@ static double ComputeThetaBetaRatio(
 	const std::vector<int>& ratio_channels,
 	const std::array<float, 8>& theta_sample,
 	const std::array<float, 8>& beta_sample,
-	std::array<double, 250>& theta_power_window,
-	std::array<double, 250>& beta_power_window,
+	std::vector<double>& theta_power_window,
+	std::vector<double>& beta_power_window,
 	int& power_window_index,
 	int& power_window_count,
 	double& theta_power_sum,
@@ -2497,8 +2538,8 @@ static void UpdateThetaBetaRatio(
 	const std::array<float, 8>& theta_sample,
 	const std::array<float, 8>& beta_sample,
 	int output_index,
-	std::array<double, 250>& theta_power_window,
-	std::array<double, 250>& beta_power_window,
+	std::vector<double>& theta_power_window,
+	std::vector<double>& beta_power_window,
 	int& power_window_index,
 	int& power_window_count,
 	double& theta_power_sum,
@@ -2523,14 +2564,18 @@ struct AcquisitionState
 	int last_peak_idx = -1000;   // csucsdetektalas refrakter ideje, munkamenetenkent
 	std::atomic<double> alpha_f{ f_alpha_center };
 	std::atomic<bool> alpha_thread_running{ false };
+	std::array<Iir::Butterworth::BandPass<4>, 8> delta_filters;
 	std::array<Iir::Butterworth::BandPass<4>, 8> alpha_filters;
 	std::array<Iir::Butterworth::BandPass<4>, 8> theta_filters;
 	std::array<Iir::Butterworth::BandPass<4>, 8> beta_filters;
+	std::array<Iir::Butterworth::BandPass<4>, 8> gamma_filters;
 	std::vector<float> posterior_trace;
 	std::vector<float> theta_trace;
 	std::vector<float> beta_trace;
-	std::array<double, 250> theta_power_window{};
-	std::array<double, 250> beta_power_window{};
+	// 1 masodperces teljesitmeny-ablak; a merete a mintavetelbol jon (konstruktor).
+	// Korabban fix 250 minta volt: Unicornon 1 s, a 500 Hz-es MindRove-on csak 0.5 s.
+	std::vector<double> theta_power_window;
+	std::vector<double> beta_power_window;
 	int power_window_index = 0;
 	int power_window_count = 0;
 	double theta_power_sum = 0.0;
@@ -2585,15 +2630,38 @@ struct AcquisitionState
 		beta_trace(fft_sample_size, 0.0f),
 		profile(channel_profile)
 	{
+		// A gamma felso elet a Nyquist ala huzzuk: egy alacsonyabb mintaveteli
+		// rataju felvetelnel a 45 Hz mar ervenytelen egyutthatokat adna. 250 es
+		// 500 Hz-en a teljes 30-45 Hz megmarad.
+		const double nyquist = sampling_rate * 0.5;
+		const double gamma_high = std::min(f_gamma_high, nyquist * 0.9);
+		const double gamma_low = std::min(f_gamma_low, gamma_high * 0.5);
+		const double gamma_center = (gamma_low + gamma_high) * 0.5;
+		const double gamma_width = gamma_high - gamma_low;
+
+		const double delta_center = (f_delta_low + f_delta_high) * 0.5;
+		const double delta_width = f_delta_high - f_delta_low;
+
 		for (int ch = 0; ch < 8; ch++)
 		{
+			delta_filters[ch].setup(sampling_rate, delta_center, delta_width);
 			// arc modban a mu savja szelesebb, mint a klasszikus alfa-e.
 			alpha_filters[ch].setup(sampling_rate, profile.alpha_center, profile.alpha_width);
 			theta_filters[ch].setup(sampling_rate, f_theta_center, f_theta_width);
 			beta_filters[ch].setup(sampling_rate, f_beta_center, f_beta_width);
+			gamma_filters[ch].setup(sampling_rate, gamma_center, gamma_width);
 		}
 
 		refractory_samples = std::max(1, (int)std::round(0.048 * sampling_rate));
+
+		// Theta/beta teljesitmeny-ablak: 1 s a forras sajat mintavetelevel.
+		const int power_window = std::max(1, (int)std::round(sampling_rate));
+		theta_power_window.assign(power_window, 0.0);
+		beta_power_window.assign(power_window, 0.0);
+		power_window_index = 0;
+		power_window_count = 0;
+		theta_power_sum = 0.0;
+		beta_power_sum = 0.0;
 
 		// 1 masodperces RMS ablak a forras sajat mintaveteleval.
 		alpha_rms_window = std::max(1, (int)std::round(sampling_rate));
@@ -2778,8 +2846,10 @@ static void InitializeAcquisitionBuffers()
 	}
 	InitializeSharedData(g_data_raw);
 	InitializeSharedData(g_data);
+	InitializeSharedData(g_data_delta);
 	InitializeSharedData(g_data_theta);
 	InitializeSharedData(g_data_beta);
+	InitializeSharedData(g_data_gamma);
 	InitializeSharedData(g_data_pre);
 	InitializeSharedData(g_data_emg_filtered);
 	InitializeSharedData(g_data_emg_rms);
@@ -2884,19 +2954,28 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 	int iteration, bool async_frequency_update)
 {
 	std::array<float, 8> filtered_sample{};
+	std::array<float, 8> delta_sample{};
 	std::array<float, 8> theta_sample{};
 	std::array<float, 8> beta_sample{};
+	std::array<float, 8> gamma_sample{};
 	for (int i = 0; i < 8; ++i)
 	{
 		filtered_sample[i] = state.alpha_filters[i].filter(sample[i]);
+		delta_sample[i] = state.delta_filters[i].filter(sample[i]);
 		theta_sample[i] = state.theta_filters[i].filter(sample[i]);
 		beta_sample[i] = state.beta_filters[i].filter(sample[i]);
+		gamma_sample[i] = state.gamma_filters[i].filter(sample[i]);
 	}
 
 	{
 		std::lock_guard<std::mutex> filt_lock(g_data.mtx);
 		for (int i = 0; i < 8; ++i)
 			g_data.data[i][iteration] = filtered_sample[i];
+	}
+	{
+		std::lock_guard<std::mutex> delta_lock(g_data_delta.mtx);
+		for (int i = 0; i < 8; ++i)
+			g_data_delta.data[i][iteration] = delta_sample[i];
 	}
 	{
 		std::lock_guard<std::mutex> theta_lock(g_data_theta.mtx);
@@ -2907,6 +2986,11 @@ static void ProcessEegSample(const std::array<float, 8>& sample, AcquisitionStat
 		std::lock_guard<std::mutex> beta_lock(g_data_beta.mtx);
 		for (int i = 0; i < 8; ++i)
 			g_data_beta.data[i][iteration] = beta_sample[i];
+	}
+	{
+		std::lock_guard<std::mutex> gamma_lock(g_data_gamma.mtx);
+		for (int i = 0; i < 8; ++i)
+			g_data_gamma.data[i][iteration] = gamma_sample[i];
 	}
 
 	UpdateThetaBetaRatio(state.profile.ratio_channels, theta_sample, beta_sample, iteration, state.theta_power_window, state.beta_power_window,
@@ -3360,14 +3444,18 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 
 	for (int ch = 0; ch < 8; ++ch)
 	{
+		rec->delta[ch].resize(n);
 		rec->alpha[ch].resize(n);
 		rec->theta[ch].resize(n);
 		rec->beta[ch].resize(n);
+		rec->gamma[ch].resize(n);
 	}
 	rec->ratio.resize(n);
 
-	std::array<double, 250> theta_window{};
-	std::array<double, 250> beta_window{};
+	// 1 s-os ablak a felvetel sajat mintavetelebol (mint az elo agon).
+	const int power_window = std::max(1, (int)std::round(rec->sampling_rate));
+	std::vector<double> theta_window(power_window, 0.0);
+	std::vector<double> beta_window(power_window, 0.0);
 	int window_index = 0;
 	int window_count = 0;
 	double theta_sum = 0.0;
@@ -3389,6 +3477,8 @@ static std::shared_ptr<Recording> LoadRecording(const std::string& path, std::st
 			theta_sample[ch] = state.theta_filters[ch].filter(pre_value);
 			beta_sample[ch] = state.beta_filters[ch].filter(pre_value);
 
+			rec->delta[ch][i] = state.delta_filters[ch].filter(pre_value);
+			rec->gamma[ch][i] = state.gamma_filters[ch].filter(pre_value);
 			rec->alpha[ch][i] = alpha_sample[ch];
 			rec->theta[ch][i] = theta_sample[ch];
 			rec->beta[ch][i] = beta_sample[ch];
